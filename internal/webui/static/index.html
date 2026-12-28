@@ -43,6 +43,7 @@
     <symbol id="i-palette" viewBox="0 0 24 24"><circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/></symbol>
     <symbol id="i-check" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></symbol>
     <symbol id="i-share" viewBox="0 0 24 24"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></symbol>
+    <symbol id="i-external" viewBox="0 0 24 24"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></symbol>
   </defs>
 </svg>
 
@@ -58,6 +59,10 @@
         </svg>
       </div>
       <h1>NekoSpeed</h1>
+      <button type="button" class="version-chip" id="appVersionBtn" aria-expanded="false" aria-controls="envGeoPopover" title="查看程序版本与检查更新">
+        <span class="version-chip-dot hidden" id="appUpdateDot" aria-hidden="true"></span>
+        <span id="appVersionText">v…</span>
+      </button>
     </div>
 
     <div class="topbar-right">
@@ -99,6 +104,42 @@
                 <svg class="ico"><use href="#i-database"/></svg>
                 <span id="geoBtnLabel">更新 GeoIP</span>
               </button>
+            </div>
+          </div>
+          <div class="popover-divider"></div>
+          <div class="popover-section" id="appUpdateSection">
+            <div class="popover-row-head">
+              <span class="popover-title">程序版本与更新</span>
+              <span class="geo-mode-badge" id="updateStatusBadge">未检查</span>
+            </div>
+            <p class="popover-desc" id="updateVersionDesc">正在读取当前版本信息…</p>
+            <div class="geo-progress hidden" id="updateProgressWrap">
+              <div class="geo-progress-bar" id="updateProgressBar"></div>
+            </div>
+            <p class="update-hint hidden" id="updateHintText"></p>
+            <div class="update-popover-foot">
+              <a class="update-release-link hidden" id="updateReleaseLink" href="#" target="_blank" rel="noopener noreferrer">
+                <span>Release 详情</span>
+                <svg class="ico"><use href="#i-external"/></svg>
+              </a>
+              <div class="update-popover-actions">
+                <button type="button" class="btn btn-secondary btn-xs" id="checkUpdateBtn">
+                  <svg class="ico"><use href="#i-refresh"/></svg>
+                  <span id="checkUpdateLabel">检查更新</span>
+                </button>
+                <button type="button" class="btn btn-primary btn-xs hidden" id="applyUpdateBtn">
+                  <svg class="ico"><use href="#i-download"/></svg>
+                  <span id="applyUpdateLabel">一键更新</span>
+                </button>
+                <button type="button" class="btn btn-primary btn-xs hidden" id="restartUpdateBtn">
+                  <svg class="ico"><use href="#i-rotate-ccw"/></svg>
+                  <span id="restartUpdateLabel">立即重启生效</span>
+                </button>
+                <a class="btn btn-primary btn-xs hidden" id="openReleaseUpdateBtn" href="#" target="_blank" rel="noopener noreferrer">
+                  <svg class="ico"><use href="#i-external"/></svg>
+                  <span>前往下载</span>
+                </a>
+              </div>
             </div>
           </div>
         </div>

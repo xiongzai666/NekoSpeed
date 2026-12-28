@@ -13,10 +13,12 @@ import (
 	"github.com/metacubex/mihomo/component/resolver"
 
 	"nekospeed/internal/runner"
+	"nekospeed/internal/updater"
 	"nekospeed/internal/webui"
 )
 
 func main() {
+	updater.CleanupOldBinary()
 	resolver.DisableIPv6 = false
 	var (
 		source      = flag.String("sub", "", "订阅链接或本地文件路径（Clash YAML 或分享链接订阅）")
@@ -42,11 +44,24 @@ func main() {
 		bandwidth   = flag.String("bandwidth", "", "本地带宽标签（如 1Gbps/1000Mbps），未指定时自动取测速峰值")
 		preflight   = flag.Bool("preflight", true, "测试前探测服务器 IP 可达性并锁定活 IP（应对 DDNS 轮换 IP 被封锁）")
 		theme       = flag.String("theme", "", "渲染主题名称（如 blue_dark），为空时随机选择")
-		proxy       = flag.String("proxy", "", "拉取订阅使用的代理（如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080），默认读取 HTTPS_PROXY 环境变量")
+		proxy       = flag.String("proxy", "", "拉取订阅或检查更新使用的代理（如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080），默认读取 HTTPS_PROXY 环境变量")
 		web         = flag.String("web", "", "启动内嵌 Web UI（如 :18189 或 18189），非空即启用")
 		webToken    = flag.String("web-token", os.Getenv("NEKOSPEED_WEB_TOKEN"), "Web UI 访问令牌（非空时启用接口鉴权，也可通过 NEKOSPEED_WEB_TOKEN 环境变量设置）")
+		versionFlag = flag.Bool("version", false, "输出当前版本信息并退出")
+		checkUpdate = flag.Bool("check-update", false, "检查 GitHub 最新版本并退出（支持 -proxy）")
+		doUpdate    = flag.Bool("update", false, "检查并原地更新当前桌面端程序（强制校验 SHA-256，支持 -proxy）")
 	)
 	flag.Parse()
+
+	if *versionFlag {
+		fmt.Printf("NekoSpeed %s (%s/%s)\n", runner.Version, runtime.GOOS, runtime.GOARCH)
+		return
+	}
+
+	if *checkUpdate || *doUpdate {
+		runSelfUpdate(*doUpdate, *proxy)
+		return
+	}
 
 	outFlagSet := false
 	flag.Visit(func(f *flag.Flag) {
@@ -113,6 +128,47 @@ func main() {
 		fmt.Printf(format+"\n", args...)
 	})
 	fatalIf(err, "执行测速")
+}
+
+func runSelfUpdate(apply bool, proxy string) {
+	ctx := context.Background()
+	chk, err := updater.Check(ctx, updater.CheckOptions{
+		CurrentVersion: runner.Version,
+		Proxy:          proxy,
+	})
+	fatalIf(err, "检查更新")
+
+	fmt.Printf("当前版本：%s\n最新版本：%s\n发布页面：%s\n", chk.CurrentVersion, chk.LatestVersion, chk.ReleaseURL)
+	if !chk.HasUpdate {
+		fmt.Println("当前已是最新版本，无需更新。")
+		return
+	}
+	if !apply {
+		if chk.CanSelfUpdate {
+			fmt.Printf("发现新版本（%s），运行 `nekospeed -update` 即可校验 SHA-256 并自动更新。\n", chk.AssetName)
+		} else if chk.CantUpdateReason != "" {
+			fmt.Printf("发现新版本：%s\n", chk.CantUpdateReason)
+		}
+		return
+	}
+	if !chk.CanSelfUpdate {
+		fmt.Fprintf(os.Stderr, "无法自动更新：%s\n请前往发布页手动下载：%s\n", chk.CantUpdateReason, chk.ReleaseURL)
+		os.Exit(1)
+	}
+
+	lastStage := ""
+	res, err := updater.Apply(ctx, updater.ApplyOptions{
+		Check: chk,
+		Proxy: proxy,
+		OnProgress: func(stage string, pct int) {
+			if stage != lastStage {
+				fmt.Printf("[%3d%%] %s\n", pct, stage)
+				lastStage = stage
+			}
+		},
+	})
+	fatalIf(err, "自动更新")
+	fmt.Printf("更新完成：%s → %s\nSHA-256：%s\n请重新启动 NekoSpeed 以使用新版本。\n", res.OldVersion, res.NewVersion, res.SHA256)
 }
 
 func fatalIf(err error, what string) {

@@ -93,7 +93,7 @@ go build -o nekospeed ./cmd/nekospeed
 
 ### 操作工作流
 
-1. **紧凑工作台与三模式导入**：采用左右可分栏精简工作台与顶栏状态集成设计（含「更新 IP 库」并发更新浮层与运行环境指示）。支持「订阅链接 / 本地文件 / 粘贴文本」切换与 `.yaml` / `.txt` 拖拽上传；粘贴多行节点、`proxies:` 或分享链接时自动切换至「粘贴文本」，替换来源时自动重置未锁定订阅名。
+1. **紧凑工作台与三模式导入**：采用左右可分栏精简工作台与顶栏状态集成设计（含「更新 IP 库」并发更新、程序版本检查与桌面端一键自更新浮层及运行环境指示；桌面端下载前强制比对 `SHA256SUMS.txt` 并支持一键重启生效，Android 端点击后跳转 GitHub Release 页面下载新版 APK）。支持「订阅链接 / 本地文件 / 粘贴文本」切换与 `.yaml` / `.txt` 拖拽上传；粘贴多行节点、`proxies:` 或分享链接时自动切换至「粘贴文本」，替换来源时自动重置未锁定订阅名。
 2. **测前挑节点与场景预设**：提供一键场景预设（综合评测 / 仅测速 / 仅解锁省流 / 全项 + NAT）及自定义测试项，点击「挑节点」即可在不触发测速的情况下预览全部节点，支持关键词搜索、一键排除倍率节点与按需勾选目标节点。
 3. **流式看板与可拖拽拓扑分栏**：测试期间通过 SSE（`event: node`）实时推送单节点结果，前端按动画帧合批刷新表格（含延迟分档配色、解锁状态标识与节点筛选）并展示阶段进度、可用节点数、峰值速度与 ETA；入口 / 出口拓扑双栏之间支持鼠标拖拽调节宽度（`22%`–`78%`，自动记忆比例并支持双击 / 键盘复位）及点击 IP 一键复制。
 4. **免重测即时重绘与画廊视图**：测完后无需重新发起网络请求，可直接更换配色主题、排序规则、自定义水印或带宽标题前缀（例如 `1Gbps` 或 `上海电信@1Gbps`）重新渲染全套 PNG（渲染页脚自动标注系统本地时区，支持中文地区与城市中文映射），并在全宽画廊与支持滚轮缩放的灯箱中浏览对比。
@@ -122,8 +122,8 @@ go build -o nekospeed ./cmd/nekospeed
 |---|---|---|
 | `-sub` | - | 订阅链接或本地文件路径（自动识别 Clash YAML 或分享链接） |
 | `-config` | - | 本地 Clash 配置文件路径（等价于 `-sub` 本地文件） |
-| `-proxy` | 环境变量 `HTTPS_PROXY` | 拉取订阅时使用的 HTTP/SOCKS5 代理（如 `http://127.0.0.1:7890`，不影响测速直连） |
-| `-tests` | `all` | 测试项，逗号分隔：`speed,media,ai,topo,nat` 或 `all` |
+| `-proxy` | 环境变量 `HTTPS_PROXY` | 拉取订阅或检查/下载更新时使用的 HTTP/SOCKS5 代理（如 `http://127.0.0.1:7890`，不影响测速直连） |
+| `-tests` | `all` | 测试项，逗号分隔：`speed,latency,media,ai,topo,nat` 或 `all` |
 | `-threads` | `8` | 测速下载并发线程数（`1-32`） |
 | `-duration` | `10` | 单节点测速时长（秒，`1-30`） |
 | `-max-mb` | `0` | 单节点下载测速流量上限（MB，`0` 表示不限制） |
@@ -146,6 +146,9 @@ go build -o nekospeed ./cmd/nekospeed
 | `-preflight` | `true` | 测试前采样多公共 DNS 并 TCP 探活，锁定可用服务器 IP 并过滤 Fake-IP |
 | `-web` | - | 启动内嵌 Web UI 并指定监听地址（如 `127.0.0.1:18189` 或 `:18189`） |
 | `-web-token` | 环境变量 `NEKOSPEED_WEB_TOKEN` | Web UI 接口鉴权令牌；非空时保护 `/api/*` 与 `/files/*` |
+| `-version` | `false` | 输出当前版本号与平台架构并退出 |
+| `-check-update` | `false` | 检查 GitHub 最新 Release 版本并退出（支持 `-proxy`） |
+| `-update` | `false` | 桌面端一键原地更新：拉取 `SHA256SUMS.txt` 强制校验摘要后原子替换当前可执行文件（支持 `-proxy`） |
 
 ### 支持的订阅格式
 
@@ -179,7 +182,7 @@ go build -o nekospeed ./cmd/nekospeed
 针对国内网络环境与本地代理干扰，程序在运行时默认启用以下防护（排查思路与真实案例详见 [问题排查与防护机制](docs/troubleshooting.md)）：
 
 1. **物理网卡自动绑定（防 TUN 套代理）**：自动扫描系统默认路由对应的物理网卡（过滤 `Mihomo`、`Clash`、`utun`、`wintun`、`sing-box`、`tailscale` 等虚拟接口），通过 `dialer.DefaultInterface` 直绑物理网卡发送测速与预检流量；当本机开启 TUN 且未显式指定 `-proxy`/环境变量代理、拉取订阅遇到 `403` 时，也会自动切换至物理网卡直连重试。
-2. **多公共 DNS + TCP 预检**：每次测试前先清空全局 `DefaultHosts` 防止 Web UI 跨任务残留，随后并发查询阿里、腾讯、114、Cloudflare、Google DNS，剔除 IPv4（`198.18.0.0/15`）与 IPv6（`fc00::/7`、`2001:2::/48`）Fake-IP，无 A 记录时自动补全 AAAA 探测并跳过无效等待，再对候选 IP 做 TCP 握手探活，规避 DDNS 轮换池中的不可达 IP。
+2. **多公共 DNS + 直连 DoH 兜底与 QUIC 兼容**：每次测试前先清空全局 `DefaultHosts` 防止 Web UI 跨任务残留，随后并发查询阿里、腾讯、114、Cloudflare、Google 53 端口 DNS；当宿主机网络拦截 53 端口或返回 Fake-IP（IPv4 `198.18.0.0/15`、IPv6 `fc00::/7` / `2001:2::/48`）时，自动经物理网卡直连 IP 字面量 DoH（`223.5.5.5`、`1.12.12.12`、`1.1.1.1`）补救并挂载反 Fake-IP 代理域名解析器，再对候选 IP 做 TCP 握手探活。对于未显式配置 `InitialPacketSize` 的 QUIC 系出站（TUIC / Hysteria2 / Hysteria / ShadowQUIC），自动锁定 RFC 9000 最小初始包长 `1200` 字节，规避部分 VPN / PPPoE / 移动网络的 PMTU 丢包握手超时。
 3. **多源与离线分层 GeoIP 引擎**：
    - **离线多库自动加速**：程序按 `NEKOSPEED_GEOIP_DIR` → 当前工作目录 `geoip/` → 可执行文件同级 `geoip/` 顺序自动探测离线库，加载 `GeoCN.mmdb`（国内双栈省市区县 + 运营商）、`ipinfo_lite.mmdb`（日更全球国家 + ASN，若缺失则自动回退 `GeoLite2-ASN.mmdb`）与 `GeoLite2-City.mmdb`（全球城市中文名）。可在 Web UI 顶栏环境与 GeoIP 状态浮层中点击**「更新 IP 库」**一键并发下载校验，优先拉取本仓 `geoip-latest` Release 并自动回退至上游公开镜像；如本机配置了 `NEKOSPEED_IPINFO_TOKEN`，亦可直连 IPinfo 官方下载 `ipinfo_lite.mmdb`。
    - **在线容灾与物理落地校准**：本地未安装离线库时，优先走国际源（`ip-api.com` → `api.ip.sb` → `ipwho.is` → `get.geojs.io`），仅对判定为中国大陆（`CN`）或本机公网 IP 再触发国内高精接口（纯真 CZ88 → Mir6 → 百度大数据 → 太平洋电脑网），避免海外 IP 浪费国内额度与多余 RTT，并保留 24 小时进程级缓存与 3 分钟故障冷却；代理出口优先通过 Cloudflare Trace 实测真实落地 IP 与国家代码，再由本地 MMDB 或国际在线源补全城市、省区与 ASN / 组织信息（`colo` 机房三字码不再写入城市或省区，避免误标为真实出口城市）。
@@ -237,6 +240,7 @@ NekoSpeed/
 ├── internal/
 │   ├── runner/                    # 测试编排、并发与串行信号量控制、ReRender 重绘、标题格式化
 │   ├── webui/                     # Web UI HTTP 服务端、SSE 推送、令牌鉴权与 static/ 前端资源
+│   ├── updater/                   # GitHub Release 版本检查、SHA-256 强制校验与桌面端原子自更新
 │   ├── subscription/              # 订阅拉取、重试/HTTP1.1 降级、Clash YAML 与分享链接解析
 │   ├── nodepool/                  # mihomo 代理封装、物理网卡自动绑定、多 DNS 预检防 Fake-IP
 │   ├── tester/                    # 延迟（httptrace）、下载测速与 STUN NAT 类型探测
@@ -263,7 +267,7 @@ NekoSpeed/
 
 | 组件 / 数据 | 许可 / 用途说明 |
 |---|---|
-| `github.com/metacubex/mihomo` (`v1.19.34`) | GPL-3.0；节点协议解析与底层拨号（静态链接，决定本仓主协议） |
+| `github.com/metacubex/mihomo` (`v1.19.36`) | GPL-3.0；节点协议解析与底层拨号（静态链接，决定本仓主协议） |
 | `NotoSansCJKsc-Regular.otf`（Android 内置） | SIL Open Font License 1.1；厂商 ROM 字体异常时的 PNG 渲染兜底 |
 | `golang.org/x/image`、`golang.org/x/text`、`github.com/miekg/dns` | BSD-3-Clause；图像渲染、GBK 转码与多源 DNS 解析 |
 | `gopkg.in/yaml.v3`、`github.com/pion/stun`、`github.com/oschwald/maxminddb-golang` | MIT；YAML 配置、STUN NAT 探测与 MMDB 读取 |

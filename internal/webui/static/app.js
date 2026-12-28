@@ -38,6 +38,23 @@
   var geoProgressBar = el('geoProgressBar');
   var geoFilesList = el('geoFilesList');
   var geoAttribution = el('geoAttribution');
+  var appVersionBtn = el('appVersionBtn');
+  var appVersionText = el('appVersionText');
+  var appUpdateDot = el('appUpdateDot');
+  var appUpdateSection = el('appUpdateSection');
+  var updateStatusBadge = el('updateStatusBadge');
+  var updateVersionDesc = el('updateVersionDesc');
+  var updateProgressWrap = el('updateProgressWrap');
+  var updateProgressBar = el('updateProgressBar');
+  var updateHintText = el('updateHintText');
+  var updateReleaseLink = el('updateReleaseLink');
+  var checkUpdateBtn = el('checkUpdateBtn');
+  var checkUpdateLabel = el('checkUpdateLabel');
+  var applyUpdateBtn = el('applyUpdateBtn');
+  var applyUpdateLabel = el('applyUpdateLabel');
+  var restartUpdateBtn = el('restartUpdateBtn');
+  var restartUpdateLabel = el('restartUpdateLabel');
+  var openReleaseUpdateBtn = el('openReleaseUpdateBtn');
   var toggleAdvBtn = el('toggleAdvBtn');
   var advDrawer = el('advDrawer');
   var advSummaryChip = el('advSummaryChip');
@@ -177,6 +194,14 @@
     geoUpdating: false,
     geoPollTimer: null,
     lastGeoState: null,
+    appVersion: '',
+    lastUpdateState: null,
+    updateChecking: false,
+    appUpdating: false,
+    updateReady: false,
+    updateRestarting: false,
+    updatePollTimer: null,
+    autoUpdateChecked: false,
     lastNetEnv: null,
     envPopoverPinned: false,
     envHoverTimer: null,
@@ -487,11 +512,12 @@
     applyUITheme(next, true);
   });
 
-  // 2. 顶栏环境与 GeoIP 合并弹出卡片
+  // 2. 顶栏环境、GeoIP 与版本更新弹出卡片
   function setEnvPopoverOpen(open, pinned) {
     if (typeof pinned === 'boolean') state.envPopoverPinned = pinned;
     envGeoPopover.classList.toggle('hidden', !open);
     envGeoBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (appVersionBtn) appVersionBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
   }
 
   envGeoBtn.addEventListener('click', function (e) {
@@ -504,15 +530,32 @@
     }
   });
 
+  if (appVersionBtn) {
+    appVersionBtn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      var isOpen = !envGeoPopover.classList.contains('hidden');
+      if (isOpen && state.envPopoverPinned) {
+        setEnvPopoverOpen(false, false);
+      } else {
+        setEnvPopoverOpen(true, true);
+        if (appUpdateSection && appUpdateSection.scrollIntoView) {
+          try { appUpdateSection.scrollIntoView({ block: 'nearest' }); } catch (err) {}
+        }
+      }
+    });
+  }
+
   envGeoWrap.addEventListener('mouseenter', function () {
     if (state.envHoverTimer) { clearTimeout(state.envHoverTimer); state.envHoverTimer = null; }
     setEnvPopoverOpen(true);
   });
 
   envGeoWrap.addEventListener('mouseleave', function () {
-    if (state.envPopoverPinned || state.geoUpdating) return;
+    if (state.envPopoverPinned || state.geoUpdating || state.appUpdating || state.updateRestarting) return;
     state.envHoverTimer = setTimeout(function () {
-      if (!state.envPopoverPinned && !state.geoUpdating) setEnvPopoverOpen(false, false);
+      if (!state.envPopoverPinned && !state.geoUpdating && !state.appUpdating && !state.updateRestarting) {
+        setEnvPopoverOpen(false, false);
+      }
     }, 180);
   });
 
@@ -1248,6 +1291,7 @@
       statusText.textContent = '就绪';
     }
     if (state.lastGeoState) renderGeoStatus(state.lastGeoState);
+    if (state.lastUpdateState) renderUpdateStatus(state.lastUpdateState);
     if (state.historyPopoverOpen) renderHistoryList();
     var bridge = androidBridge();
     if (bridge && typeof bridge.onRunningStateChanged === 'function') {
@@ -2288,7 +2332,7 @@
     if (state.historyPopoverOpen && historyPickerWrap && !historyPickerWrap.contains(e.target)) {
       closeHistoryPopover();
     }
-    if (envGeoWrap && !envGeoWrap.contains(e.target)) {
+    if (envGeoWrap && !envGeoWrap.contains(e.target) && (!appVersionBtn || !appVersionBtn.contains(e.target))) {
       setEnvPopoverOpen(false, false);
     }
   });
@@ -2867,6 +2911,315 @@
 
   if (updateGeoBtn) updateGeoBtn.addEventListener('click', triggerGeoUpdate);
 
+  function compactVersionLabel(ver) {
+    var s = String(ver || '').trim();
+    var m = s.match(/^(v?\d{4}\.\d{1,2}\.\d{1,2})-/);
+    return m ? m[1] : s;
+  }
+
+  // 程序版本检查与桌面端一键自更新（Android 端自动降级为跳转 Release 页面）
+  function renderUpdateStatus(u) {
+    if (!u) return;
+    state.lastUpdateState = u;
+    if (u.currentVersion) state.appVersion = u.currentVersion;
+    state.appUpdating = Boolean(u.updating);
+    state.updateReady = Boolean(u.readyToRestart);
+    state.updateRestarting = Boolean(u.restarting);
+
+    var curVer = state.appVersion || u.currentVersion || 'dev';
+    var chk = u.check || null;
+    var hasUpdate = Boolean(chk && chk.hasUpdate);
+    var canSelf = Boolean(chk && chk.canSelfUpdate);
+    var busy = state.isRunning || state.geoUpdating || state.appUpdating || state.updateRestarting;
+
+    if (appVersionBtn && appVersionText && appUpdateDot) {
+      appVersionBtn.classList.toggle('has-update', hasUpdate && !state.updateReady);
+      appVersionBtn.classList.toggle('is-ready', state.updateReady);
+      appUpdateDot.classList.toggle('hidden', !hasUpdate && !state.updateReady);
+      if (state.updateReady) {
+        appVersionText.textContent = '待重启生效';
+        appVersionBtn.title = '已安装 ' + (u.readyVersion || '') + '，点击打开面板并重启生效';
+      } else if (hasUpdate && chk) {
+        appVersionText.textContent = '新版 ' + compactVersionLabel(chk.latestVersion);
+        appVersionBtn.title = '当前版本 ' + curVer + '，发现新版本 ' + chk.latestVersion + '，点击查看更新';
+      } else {
+        appVersionText.textContent = curVer;
+        appVersionBtn.title = '当前版本 ' + curVer + '，点击检查更新';
+      }
+    }
+
+    if (updateStatusBadge) {
+      updateStatusBadge.classList.remove('is-offline', 'is-hybrid', 'is-online', 'is-error');
+      if (state.updateRestarting) {
+        updateStatusBadge.classList.add('is-hybrid');
+        updateStatusBadge.textContent = '重启中';
+      } else if (state.updateReady) {
+        updateStatusBadge.classList.add('is-offline');
+        updateStatusBadge.textContent = '待重启';
+      } else if (state.appUpdating) {
+        updateStatusBadge.classList.add('is-hybrid');
+        updateStatusBadge.textContent = '更新中 ' + (u.pct || 0) + '%';
+      } else if (state.updateChecking) {
+        updateStatusBadge.classList.add('is-hybrid');
+        updateStatusBadge.textContent = '检查中';
+      } else if (u.lastError) {
+        updateStatusBadge.classList.add('is-error');
+        updateStatusBadge.textContent = '更新失败';
+      } else if (hasUpdate) {
+        updateStatusBadge.classList.add('is-online');
+        updateStatusBadge.textContent = '发现新版本';
+      } else if (chk) {
+        updateStatusBadge.classList.add('is-offline');
+        updateStatusBadge.textContent = '已是最新';
+      } else {
+        updateStatusBadge.textContent = '未检查';
+      }
+    }
+
+    if (updateVersionDesc) {
+      if (state.updateRestarting) {
+        updateVersionDesc.textContent = '正在重启 NekoSpeed 并加载新版本，页面稍后将自动重连…';
+      } else if (state.appUpdating) {
+        updateVersionDesc.textContent = u.stage || '正在下载并校验更新包…';
+      } else if (state.updateReady) {
+        updateVersionDesc.textContent = '已就绪：' + curVer + ' → ' + (u.readyVersion || '') + '，重启程序后立即生效。';
+      } else if (hasUpdate && chk) {
+        var sizePart = chk.assetSize > 0 ? (' · ' + formatGeoBytes(chk.assetSize)) : '';
+        updateVersionDesc.textContent = '当前 ' + curVer + ' → 最新 ' + chk.latestVersion + sizePart;
+      } else if (chk) {
+        updateVersionDesc.textContent = '当前版本 ' + curVer + ' 已是最新版本。';
+      } else {
+        updateVersionDesc.textContent = '当前版本：' + curVer;
+      }
+    }
+
+    if (updateProgressWrap && updateProgressBar) {
+      updateProgressWrap.classList.toggle('hidden', !state.appUpdating);
+      if (state.appUpdating) {
+        var pct = Math.max(5, Math.min(100, parseInt(u.pct, 10) || 5));
+        updateProgressBar.style.width = pct + '%';
+      }
+    }
+
+    if (updateHintText) {
+      var hint = '';
+      var isErr = false;
+      if (u.lastError) {
+        hint = u.lastError;
+        isErr = true;
+      } else if (state.updateReady && u.sha256) {
+        hint = 'SHA-256 校验通过：' + String(u.sha256).slice(0, 16) + '…';
+      } else if (hasUpdate && !canSelf && chk && chk.cantUpdateReason) {
+        hint = chk.cantUpdateReason;
+      }
+      updateHintText.textContent = hint;
+      updateHintText.classList.toggle('hidden', !hint);
+      updateHintText.classList.toggle('is-error', isErr);
+    }
+
+    var releaseUrl = (chk && chk.releaseUrl) ? chk.releaseUrl : '';
+    if (updateReleaseLink) {
+      if (releaseUrl) {
+        updateReleaseLink.href = releaseUrl;
+        updateReleaseLink.classList.remove('hidden');
+      } else {
+        updateReleaseLink.classList.add('hidden');
+      }
+    }
+
+    if (checkUpdateBtn && checkUpdateLabel) {
+      checkUpdateBtn.disabled = state.updateChecking || state.appUpdating || state.updateRestarting;
+      checkUpdateLabel.textContent = state.updateChecking ? '检查中…' : '检查更新';
+    }
+
+    if (applyUpdateBtn && applyUpdateLabel) {
+      var showApply = hasUpdate && canSelf && !state.updateReady;
+      applyUpdateBtn.classList.toggle('hidden', !showApply);
+      applyUpdateBtn.disabled = busy;
+      applyUpdateLabel.textContent = state.appUpdating ? ('更新中 ' + (u.pct || 0) + '%') : '一键更新';
+    }
+
+    if (restartUpdateBtn && restartUpdateLabel) {
+      restartUpdateBtn.classList.toggle('hidden', !state.updateReady);
+      restartUpdateBtn.disabled = busy;
+      restartUpdateLabel.textContent = state.updateRestarting ? '重启中…' : '立即重启生效';
+    }
+
+    if (openReleaseUpdateBtn) {
+      var showOpenRelease = hasUpdate && !canSelf && !state.updateReady && Boolean(releaseUrl);
+      openReleaseUpdateBtn.classList.toggle('hidden', !showOpenRelease);
+      if (releaseUrl) openReleaseUpdateBtn.href = releaseUrl;
+    }
+  }
+
+  function stopUpdatePolling() {
+    if (state.updatePollTimer) {
+      clearInterval(state.updatePollTimer);
+      state.updatePollTimer = null;
+    }
+  }
+
+  function startUpdatePolling() {
+    if (state.updatePollTimer) return;
+    state.updatePollTimer = setInterval(function () {
+      apiFetch('/api/update/status').then(function (r) {
+        if (!r.ok) return null;
+        return r.json();
+      }).then(function (u) {
+        if (!u) return;
+        var wasUpdating = state.appUpdating;
+        renderUpdateStatus(u);
+        if (!u.updating) {
+          stopUpdatePolling();
+          if (wasUpdating) {
+            if (u.lastError) {
+              showToast('程序更新失败：' + u.lastError, 'err');
+            } else if (u.readyToRestart) {
+              showToast('新版本 ' + (u.readyVersion || '') + ' 已校验并安装，点击「立即重启生效」完成升级', 'ok');
+            }
+          }
+        }
+      }).catch(function () {});
+    }, 800);
+  }
+
+  function triggerUpdateCheck(force, silent) {
+    if (state.updateChecking || state.appUpdating || state.updateRestarting) return;
+    state.updateChecking = true;
+    if (state.lastUpdateState) renderUpdateStatus(state.lastUpdateState);
+    else if (checkUpdateBtn && checkUpdateLabel) {
+      checkUpdateBtn.disabled = true;
+      checkUpdateLabel.textContent = '检查中…';
+    }
+
+    var proxyVal = el('proxy') ? el('proxy').value.trim() : '';
+    apiFetch('/api/update/check', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ proxy: proxyVal, force: Boolean(force) })
+    }).then(function (resp) {
+      if (!resp.ok) {
+        return resp.text().then(function (t) { throw new Error(t || ('HTTP ' + resp.status)); });
+      }
+      return resp.json();
+    }).then(function (u) {
+      state.updateChecking = false;
+      renderUpdateStatus(u);
+      if (!silent) {
+        if (u.check && u.check.hasUpdate) {
+          showToast('发现新版本 ' + u.check.latestVersion, 'ok');
+        } else {
+          showToast('当前已是最新版本（' + (u.currentVersion || '') + '）', 'ok');
+        }
+      }
+    }).catch(function (err) {
+      state.updateChecking = false;
+      if (state.lastUpdateState) renderUpdateStatus(state.lastUpdateState);
+      else if (checkUpdateBtn && checkUpdateLabel) {
+        checkUpdateBtn.disabled = false;
+        checkUpdateLabel.textContent = '检查更新';
+      }
+      if (!silent && err && err.status !== 401) {
+        if (updateHintText) {
+          updateHintText.textContent = err.message || '检查更新失败';
+          updateHintText.classList.remove('hidden');
+          updateHintText.classList.add('is-error');
+        }
+        showToast('检查更新失败：' + (err.message || '网络异常'), 'warn');
+      }
+    });
+  }
+
+  function triggerUpdateApply() {
+    if (state.appUpdating || state.isRunning || state.geoUpdating || state.updateRestarting) return;
+    var proxyVal = el('proxy') ? el('proxy').value.trim() : '';
+    if (applyUpdateBtn) applyUpdateBtn.disabled = true;
+    apiFetch('/api/update/apply', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ proxy: proxyVal })
+    }).then(function (resp) {
+      if (!resp.ok) {
+        return resp.text().then(function (t) { throw new Error(t || ('HTTP ' + resp.status)); });
+      }
+      return resp.json();
+    }).then(function (u) {
+      renderUpdateStatus(u);
+      startUpdatePolling();
+      showToast('已开始下载更新包并校验 SHA-256…', 'ok');
+    }).catch(function (err) {
+      if (state.lastUpdateState) renderUpdateStatus(state.lastUpdateState);
+      if (err && err.status !== 401) {
+        showToast(err.message || '启动更新失败', 'warn');
+      }
+    });
+  }
+
+  function waitForRestartReconnect(targetVer) {
+    var deadline = Date.now() + 35000;
+    function poll() {
+      if (Date.now() > deadline) {
+        state.updateRestarting = false;
+        if (state.lastUpdateState) {
+          state.lastUpdateState.restarting = false;
+          renderUpdateStatus(state.lastUpdateState);
+        }
+        showToast('等待自动重连超时，若新版本未自动拉起请手动重新启动 NekoSpeed', 'warn');
+        return;
+      }
+      apiFetch('/api/status').then(function (r) {
+        if (!r.ok) throw new Error('not ready');
+        return r.json();
+      }).then(function (st) {
+        showToast('已升级至 ' + (st.version || targetVer || '新版本') + '，正在刷新页面…', 'ok');
+        setTimeout(function () { window.location.reload(); }, 350);
+      }).catch(function () {
+        setTimeout(poll, 900);
+      });
+    }
+    setTimeout(poll, 1200);
+  }
+
+  function triggerUpdateRestart() {
+    if (!state.updateReady || state.updateRestarting || state.isRunning || state.geoUpdating || state.appUpdating) return;
+    state.updateRestarting = true;
+    if (state.lastUpdateState) {
+      state.lastUpdateState.restarting = true;
+      renderUpdateStatus(state.lastUpdateState);
+    }
+    if (state.eventSource) {
+      try { state.eventSource.close(); } catch (e) {}
+      state.eventSource = null;
+    }
+    apiFetch('/api/update/restart', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}'
+    }).then(function (resp) {
+      if (!resp.ok) {
+        return resp.text().then(function (t) { throw new Error(t || ('HTTP ' + resp.status)); });
+      }
+      return resp.json();
+    }).then(function (res) {
+      showToast('正在重启 NekoSpeed，请稍候…', 'ok');
+      waitForRestartReconnect(res && res.version);
+    }).catch(function (err) {
+      state.updateRestarting = false;
+      if (state.lastUpdateState) {
+        state.lastUpdateState.restarting = false;
+        renderUpdateStatus(state.lastUpdateState);
+      }
+      connectSSE();
+      if (err && err.status !== 401) {
+        showToast(err.message || '触发重启失败', 'err');
+      }
+    });
+  }
+
+  if (checkUpdateBtn) checkUpdateBtn.addEventListener('click', function () { triggerUpdateCheck(true, false); });
+  if (applyUpdateBtn) applyUpdateBtn.addEventListener('click', triggerUpdateApply);
+  if (restartUpdateBtn) restartUpdateBtn.addEventListener('click', triggerUpdateRestart);
+
   function loadStatus() {
     return apiFetch('/api/status').then(function (r) {
       if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -2911,6 +3264,15 @@
       } else {
         updateEnvGeoSummaryPill();
       }
+      if (st.version) {
+        state.appVersion = st.version;
+      }
+      if (st.update) {
+        renderUpdateStatus(st.update);
+        if (st.update.updating) startUpdatePolling();
+      } else if (st.version && appVersionText) {
+        appVersionText.textContent = st.version;
+      }
       if (st.running) {
         state.currentRunId = st.runId || '';
         setRunningState(true, st.startedAt);
@@ -2923,6 +3285,10 @@
     loadStatus().then(function () {
       loadHistory();
       connectSSE();
+      if (!state.autoUpdateChecked && !(state.lastUpdateState && state.lastUpdateState.check)) {
+        state.autoUpdateChecked = true;
+        triggerUpdateCheck(false, true);
+      }
     }).catch(function () {});
   }
 

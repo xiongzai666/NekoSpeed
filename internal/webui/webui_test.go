@@ -2,6 +2,7 @@ package webui
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -9,12 +10,15 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"nekospeed/internal/geo"
 	"nekospeed/internal/model"
 	"nekospeed/internal/report"
+	"nekospeed/internal/runner"
+	"nekospeed/internal/updater"
 )
 
 func TestWebUIAuthAndStatus(t *testing.T) {
@@ -459,5 +463,160 @@ func TestOutBaseDirEnvAndStatusPlatform(t *testing.T) {
 	}
 	if st.Platform != runtime.GOOS {
 		t.Fatalf("GET /api/status platform = %q, 期望 %q", st.Platform, runtime.GOOS)
+	}
+}
+
+func TestUpdateEndpointsCheckApplyRestartAndGuards(t *testing.T) {
+	t.Chdir(t.TempDir())
+	var checkCalls atomic.Int32
+	restartCalled := make(chan string, 1)
+
+	s := &server{
+		hub: newHub(),
+		updateCheckFn: func(ctx context.Context, opts updater.CheckOptions) (*updater.CheckResult, error) {
+			checkCalls.Add(1)
+			return &updater.CheckResult{
+				CurrentVersion: opts.CurrentVersion,
+				LatestVersion:  "v2026.12.28-v1.19.36",
+				HasUpdate:      true,
+				ReleaseURL:     "https://github.com/xiongzai666/NekoSpeed/releases/tag/v2026.12.28-v1.19.36",
+				AssetName:      "nekospeed-windows-amd64.exe",
+				AssetURL:       "https://example.test/nekospeed.exe",
+				ChecksumURL:    "https://example.test/SHA256SUMS.txt",
+				CanSelfUpdate:  true,
+				CheckedAt:      time.Now().Format(time.RFC3339),
+			}, nil
+		},
+		updateApplyFn: func(ctx context.Context, opts updater.ApplyOptions) (*updater.ApplyResult, error) {
+			if opts.OnProgress != nil {
+				opts.OnProgress("正在下载更新包…", 50)
+				opts.OnProgress("更新完成，重启程序后生效", 100)
+			}
+			return &updater.ApplyResult{
+				OldVersion:      runner.Version,
+				NewVersion:      opts.Check.LatestVersion,
+				ExePath:         "/tmp/fake-nekospeed",
+				SHA256:          strings.Repeat("a", 64),
+				RestartRequired: true,
+			}, nil
+		},
+		restartFn: func(exePath string) error {
+			restartCalled <- exePath
+			return nil
+		},
+	}
+	h := s.handler()
+
+	// 1. 跨站 Origin 应被拒绝（CSRF 保护）
+	reqCSRF := httptest.NewRequest(http.MethodPost, "/api/update/apply", strings.NewReader(`{}`))
+	reqCSRF.Host = "127.0.0.1:18189"
+	reqCSRF.Header.Set("Origin", "https://evil.example")
+	reqCSRF.Header.Set("Content-Type", "application/json")
+	wCSRF := httptest.NewRecorder()
+	h.ServeHTTP(wCSRF, reqCSRF)
+	if wCSRF.Code != http.StatusForbidden {
+		t.Fatalf("跨站 POST /api/update/apply 期望 403, 实际 %d", wCSRF.Code)
+	}
+
+	// 2. 简单表单 Content-Type 应被拒绝（415）
+	reqCT := httptest.NewRequest(http.MethodPost, "/api/update/apply", strings.NewReader(`{}`))
+	reqCT.Header.Set("Content-Type", "text/plain")
+	wCT := httptest.NewRecorder()
+	h.ServeHTTP(wCT, reqCT)
+	if wCT.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("text/plain POST /api/update/apply 期望 415, 实际 %d", wCT.Code)
+	}
+
+	// 3. POST /api/update/check 命中缓存逻辑
+	for i := 0; i < 2; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/update/check", strings.NewReader(`{}`))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("POST /api/update/check #%d code=%d body=%s", i+1, w.Code, w.Body.String())
+		}
+	}
+	if checkCalls.Load() != 1 {
+		t.Fatalf("未强制刷新时应命中缓存仅调用 1 次, 实际 %d", checkCalls.Load())
+	}
+
+	// force=true 强制重新检查
+	reqForce := httptest.NewRequest(http.MethodPost, "/api/update/check", strings.NewReader(`{"force":true}`))
+	reqForce.Header.Set("Content-Type", "application/json")
+	wForce := httptest.NewRecorder()
+	h.ServeHTTP(wForce, reqForce)
+	if wForce.Code != http.StatusOK || checkCalls.Load() != 2 {
+		t.Fatalf("force=true 期望调用第 2 次, code=%d calls=%d", wForce.Code, checkCalls.Load())
+	}
+
+	// 4. 测速运行中禁止执行更新（409）
+	s.mu.Lock()
+	s.running = true
+	s.mu.Unlock()
+	reqBusy := httptest.NewRequest(http.MethodPost, "/api/update/apply", strings.NewReader(`{}`))
+	reqBusy.Header.Set("Content-Type", "application/json")
+	wBusy := httptest.NewRecorder()
+	h.ServeHTTP(wBusy, reqBusy)
+	if wBusy.Code != http.StatusConflict {
+		t.Fatalf("测速运行中 POST /api/update/apply 期望 409, 实际 %d", wBusy.Code)
+	}
+	s.mu.Lock()
+	s.running = false
+	s.mu.Unlock()
+
+	// 5. 未更新完成前调用 restart 应返回 400
+	reqEarlyRestart := httptest.NewRequest(http.MethodPost, "/api/update/restart", strings.NewReader(`{}`))
+	reqEarlyRestart.Header.Set("Content-Type", "application/json")
+	wEarly := httptest.NewRecorder()
+	h.ServeHTTP(wEarly, reqEarlyRestart)
+	if wEarly.Code != http.StatusBadRequest {
+		t.Fatalf("未安装更新前重启期望 400, 实际 %d", wEarly.Code)
+	}
+
+	// 6. 执行 apply（202 Accepted）并轮询到 readyToRestart=true
+	reqApply := httptest.NewRequest(http.MethodPost, "/api/update/apply", strings.NewReader(`{}`))
+	reqApply.Header.Set("Content-Type", "application/json")
+	wApply := httptest.NewRecorder()
+	h.ServeHTTP(wApply, reqApply)
+	if wApply.Code != http.StatusAccepted {
+		t.Fatalf("POST /api/update/apply 期望 202, 实际 %d (%s)", wApply.Code, wApply.Body.String())
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	ready := false
+	for time.Now().Before(deadline) {
+		wSt := httptest.NewRecorder()
+		h.ServeHTTP(wSt, httptest.NewRequest(http.MethodGet, "/api/update/status", nil))
+		var st struct {
+			ReadyToRestart bool   `json:"readyToRestart"`
+			ReadyVersion   string `json:"readyVersion"`
+		}
+		_ = json.Unmarshal(wSt.Body.Bytes(), &st)
+		if st.ReadyToRestart && st.ReadyVersion == "v2026.12.28-v1.19.36" {
+			ready = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatal("等待更新就绪超时")
+	}
+
+	// 7. 触发重启应返回 200 并调用 restartFn
+	reqRestart := httptest.NewRequest(http.MethodPost, "/api/update/restart", strings.NewReader(`{}`))
+	reqRestart.Header.Set("Content-Type", "application/json")
+	wRestart := httptest.NewRecorder()
+	h.ServeHTTP(wRestart, reqRestart)
+	if wRestart.Code != http.StatusOK {
+		t.Fatalf("POST /api/update/restart 期望 200, 实际 %d (%s)", wRestart.Code, wRestart.Body.String())
+	}
+	select {
+	case gotExe := <-restartCalled:
+		if gotExe != "/tmp/fake-nekospeed" {
+			t.Fatalf("restartFn exePath = %q, 期望 /tmp/fake-nekospeed", gotExe)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("等待 restartFn 触发超时")
 	}
 }

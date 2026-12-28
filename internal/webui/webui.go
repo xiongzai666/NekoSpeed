@@ -34,6 +34,7 @@ import (
 	"nekospeed/internal/render"
 	"nekospeed/internal/runner"
 	"nekospeed/internal/subscription"
+	"nekospeed/internal/updater"
 )
 
 const (
@@ -42,6 +43,7 @@ const (
 	maxUploadAge       = 24 * time.Hour
 	maxHubHistory      = 4000
 	tokenCookieName    = "nekospeed_token"
+	updateCheckTTL     = 30 * time.Minute
 )
 
 var (
@@ -61,7 +63,7 @@ func Serve(addr string) error {
 // ServeWithToken 在 addr 上启动带可选访问令牌保护的 Web UI 服务。
 // 启动后自动尝试打开浏览器，失败仅打印 URL。
 func ServeWithToken(addr, token string) error {
-	ln, err := net.Listen("tcp", addr)
+	ln, err := listenWithRestartRetry(addr)
 	if err != nil {
 		return fmt.Errorf("监听 %s 失败: %w", addr, err)
 	}
@@ -70,7 +72,7 @@ func ServeWithToken(addr, token string) error {
 	nodepool.RefreshNetworkEnv()
 
 	token = strings.TrimSpace(token)
-	s := &server{hub: newHub(), token: token}
+	s := &server{hub: newHub(), token: token, shutdownCh: make(chan struct{})}
 
 	bindHost, port, splitErr := net.SplitHostPort(ln.Addr().String())
 	if splitErr == nil && token == "" && !isLoopbackBindHost(bindHost) {
@@ -98,7 +100,48 @@ func ServeWithToken(addr, token string) error {
 		Handler:           s.handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-	return srv.Serve(ln)
+	restartDone := make(chan struct{})
+	s.restartFn = func(exePath string) error {
+		defer close(restartDone)
+		s.closeShutdownCh()
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+		if err := updater.RestartSelf(exePath, os.Args[1:], []string{
+			"NEKOSPEED_NO_BROWSER=1",
+			"NEKOSPEED_RESTARTING=1",
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "自动重启新版本失败: %v\n", err)
+			return err
+		}
+		return nil
+	}
+
+	err = srv.Serve(ln)
+	if errors.Is(err, http.ErrServerClosed) && s.isRestarting() {
+		<-restartDone
+		return nil
+	}
+	return err
+}
+
+func listenWithRestartRetry(addr string) (net.Listener, error) {
+	attempts := 1
+	if os.Getenv("NEKOSPEED_RESTARTING") == "1" {
+		attempts = 20
+	}
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		ln, err := net.Listen("tcp", addr)
+		if err == nil {
+			return ln, nil
+		}
+		lastErr = err
+		if i+1 < attempts {
+			time.Sleep(150 * time.Millisecond)
+		}
+	}
+	return nil, lastErr
 }
 
 func outBaseDir() string {
@@ -167,6 +210,10 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("GET /api/status", s.handleStatus)
 	mux.HandleFunc("GET /api/geoip/status", s.handleGeoIPStatus)
 	mux.HandleFunc("POST /api/geoip/update", s.handleGeoIPUpdate)
+	mux.HandleFunc("GET /api/update/status", s.handleUpdateStatus)
+	mux.HandleFunc("POST /api/update/check", s.handleUpdateCheck)
+	mux.HandleFunc("POST /api/update/apply", s.handleUpdateApply)
+	mux.HandleFunc("POST /api/update/restart", s.handleUpdateRestart)
 	mux.HandleFunc("POST /api/preview", s.handlePreview)
 	mux.HandleFunc("POST /api/run", s.handleRun)
 	mux.HandleFunc("POST /api/rerender", s.handleReRender)
@@ -241,7 +288,7 @@ func checkSameOriginRequest(r *http.Request) bool {
 
 func isJSONEndpoint(path string) bool {
 	switch path {
-	case "/api/geoip/update", "/api/preview", "/api/run", "/api/rerender":
+	case "/api/geoip/update", "/api/update/check", "/api/update/apply", "/api/update/restart", "/api/preview", "/api/run", "/api/rerender":
 		return true
 	default:
 		return false
@@ -304,6 +351,9 @@ type server struct {
 	hub   *hub
 	token string
 
+	shutdownOnce sync.Once
+	shutdownCh   chan struct{}
+
 	mu        sync.Mutex
 	running   bool
 	cancel    context.CancelFunc
@@ -317,10 +367,40 @@ type server struct {
 	geoTotal    int
 	geoLastErr  string
 
+	updateMu       sync.Mutex
+	updateCheck    *updater.CheckResult
+	updateChecked  time.Time
+	appUpdating    bool
+	updateStage    string
+	updatePct      int
+	updateReady    bool
+	updateReadyVer string
+	updateExePath  string
+	updateSHA256   string
+	updateLastErr  string
+	restarting     bool
+	restartFn      func(exePath string) error
+	updateCheckFn  func(ctx context.Context, opts updater.CheckOptions) (*updater.CheckResult, error)
+	updateApplyFn  func(ctx context.Context, opts updater.ApplyOptions) (*updater.ApplyResult, error)
+
 	histMu          sync.Mutex
 	histCache       map[string]historyCacheEntry
 	histCacheHits   int
 	histCacheMisses int
+}
+
+func (s *server) closeShutdownCh() {
+	s.shutdownOnce.Do(func() {
+		if s.shutdownCh != nil {
+			close(s.shutdownCh)
+		}
+	})
+}
+
+func (s *server) isRestarting() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.restarting
 }
 
 // runRequest 是 POST /api/run 的请求体（runner.Options 的子集 + 上传内容支持）。
@@ -490,6 +570,7 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	json.NewEncoder(w).Encode(map[string]any{
+		"version":   runner.Version,
 		"running":   running,
 		"runId":     runID,
 		"outDir":    outDir,
@@ -497,8 +578,299 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"themes":    render.ThemeNames(),
 		"netEnv":    nodepool.GetNetworkEnv(),
 		"geoip":     s.geoipStatusPayload(),
+		"update":    s.updateStatusPayload(),
 		"platform":  runtime.GOOS,
 	})
+}
+
+func (s *server) updateStatusPayload() map[string]any {
+	s.mu.Lock()
+	var chkCopy *updater.CheckResult
+	if s.updateCheck != nil {
+		c := *s.updateCheck
+		chkCopy = &c
+	}
+	updating := s.appUpdating
+	stage := s.updateStage
+	pct := s.updatePct
+	ready := s.updateReady
+	readyVer := s.updateReadyVer
+	sha := s.updateSHA256
+	restarting := s.restarting
+	lastErr := s.updateLastErr
+	s.mu.Unlock()
+
+	return map[string]any{
+		"currentVersion": runner.Version,
+		"platform":       runtime.GOOS,
+		"arch":           runtime.GOARCH,
+		"updating":       updating,
+		"stage":          stage,
+		"pct":            pct,
+		"readyToRestart": ready,
+		"readyVersion":   readyVer,
+		"sha256":         sha,
+		"restarting":     restarting,
+		"lastError":      lastErr,
+		"check":          chkCopy,
+	}
+}
+
+func (s *server) doUpdateCheck(ctx context.Context, proxy string) (*updater.CheckResult, error) {
+	fn := s.updateCheckFn
+	if fn == nil {
+		fn = updater.Check
+	}
+	return fn(ctx, updater.CheckOptions{
+		CurrentVersion: runner.Version,
+		Proxy:          strings.TrimSpace(proxy),
+	})
+}
+
+func (s *server) handleUpdateStatus(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	json.NewEncoder(w).Encode(s.updateStatusPayload())
+}
+
+func (s *server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Proxy string `json:"proxy"`
+		Force bool   `json:"force"`
+	}
+	if r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			http.Error(w, "请求体不是合法 JSON", http.StatusBadRequest)
+			return
+		}
+	}
+
+	s.updateMu.Lock()
+	defer s.updateMu.Unlock()
+
+	if !req.Force {
+		s.mu.Lock()
+		fresh := s.updateCheck != nil && time.Since(s.updateChecked) < updateCheckTTL
+		s.mu.Unlock()
+		if fresh {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			json.NewEncoder(w).Encode(s.updateStatusPayload())
+			return
+		}
+	}
+
+	res, err := s.doUpdateCheck(r.Context(), req.Proxy)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+
+	s.mu.Lock()
+	s.updateCheck = res
+	s.updateChecked = time.Now()
+	s.mu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	json.NewEncoder(w).Encode(s.updateStatusPayload())
+}
+
+func (s *server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Proxy string `json:"proxy"`
+	}
+	if r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			http.Error(w, "请求体不是合法 JSON", http.StatusBadRequest)
+			return
+		}
+	}
+
+	s.mu.Lock()
+	chk := s.updateCheck
+	s.mu.Unlock()
+
+	if chk == nil {
+		s.updateMu.Lock()
+		s.mu.Lock()
+		chk = s.updateCheck
+		s.mu.Unlock()
+		if chk == nil {
+			res, err := s.doUpdateCheck(r.Context(), req.Proxy)
+			if err != nil {
+				s.updateMu.Unlock()
+				http.Error(w, fmt.Sprintf("检查更新失败: %v", err), http.StatusBadGateway)
+				return
+			}
+			s.mu.Lock()
+			s.updateCheck = res
+			s.updateChecked = time.Now()
+			chk = res
+			s.mu.Unlock()
+		}
+		s.updateMu.Unlock()
+	}
+
+	s.mu.Lock()
+	if s.running {
+		s.mu.Unlock()
+		http.Error(w, "测速任务运行中，请等待测速完成后再更新程序", http.StatusConflict)
+		return
+	}
+	if s.geoUpdating {
+		s.mu.Unlock()
+		http.Error(w, "离线 IP 库正在更新中，请等待完成后再更新程序", http.StatusConflict)
+		return
+	}
+	if s.appUpdating {
+		s.mu.Unlock()
+		http.Error(w, "程序更新正在进行中，请稍候", http.StatusConflict)
+		return
+	}
+	if s.restarting {
+		s.mu.Unlock()
+		http.Error(w, "程序正在重启中，请稍候", http.StatusConflict)
+		return
+	}
+	if s.updateReady {
+		s.mu.Unlock()
+		http.Error(w, "新版本已完成安装，请直接点击「立即重启生效」", http.StatusConflict)
+		return
+	}
+	if s.updateCheck != nil {
+		chk = s.updateCheck
+	}
+	if chk == nil || !chk.HasUpdate {
+		s.mu.Unlock()
+		http.Error(w, "当前已是最新版本，无需更新", http.StatusBadRequest)
+		return
+	}
+	if !chk.CanSelfUpdate {
+		reason := chk.CantUpdateReason
+		if reason == "" {
+			reason = "当前环境不支持一键自更新，请前往 Release 页面手动下载"
+		}
+		s.mu.Unlock()
+		http.Error(w, reason, http.StatusBadRequest)
+		return
+	}
+
+	chkCopy := *chk
+	s.appUpdating = true
+	s.updateLastErr = ""
+	s.updateStage = "准备下载更新包…"
+	s.updatePct = 2
+	s.mu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusAccepted)
+	payload := s.updateStatusPayload()
+	payload["status"] = "updating"
+	json.NewEncoder(w).Encode(payload)
+
+	applyFn := s.updateApplyFn
+	if applyFn == nil {
+		applyFn = updater.Apply
+	}
+
+	go func(target updater.CheckResult, proxy string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+		defer cancel()
+		defer func() {
+			s.mu.Lock()
+			s.appUpdating = false
+			s.mu.Unlock()
+		}()
+
+		s.hub.logf("更新：开始下载并校验 NekoSpeed %s (%s)…", target.LatestVersion, target.AssetName)
+		lastLoggedPct := -20
+		res, err := applyFn(ctx, updater.ApplyOptions{
+			Check: &target,
+			Proxy: strings.TrimSpace(proxy),
+			OnProgress: func(stage string, pct int) {
+				s.mu.Lock()
+				s.updateStage = stage
+				s.updatePct = pct
+				s.mu.Unlock()
+				if pct-lastLoggedPct >= 20 || pct >= 85 {
+					lastLoggedPct = pct
+					s.hub.logf("更新：[%d%%] %s", pct, stage)
+				}
+			},
+		})
+
+		s.mu.Lock()
+		if err != nil {
+			s.updateLastErr = err.Error()
+			s.updateStage = "更新失败"
+			s.mu.Unlock()
+			s.hub.logf("更新：失败：%v", err)
+			return
+		}
+		s.updateLastErr = ""
+		s.updateReady = true
+		s.updateReadyVer = res.NewVersion
+		s.updateExePath = res.ExePath
+		s.updateSHA256 = res.SHA256
+		s.updateStage = "更新完成，重启程序后生效"
+		s.updatePct = 100
+		s.mu.Unlock()
+
+		shortHash := res.SHA256
+		if len(shortHash) > 12 {
+			shortHash = shortHash[:12]
+		}
+		s.hub.logf("更新：SHA-256 校验通过（%s…），已安装 %s，点击「立即重启生效」完成升级。", shortHash, res.NewVersion)
+	}(chkCopy, req.Proxy)
+}
+
+func (s *server) handleUpdateRestart(w http.ResponseWriter, r *http.Request) {
+	if r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
+		var discard map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&discard); err != nil && !errors.Is(err, io.EOF) {
+			http.Error(w, "请求体不是合法 JSON", http.StatusBadRequest)
+			return
+		}
+	}
+
+	s.mu.Lock()
+	if s.running || s.geoUpdating || s.appUpdating {
+		s.mu.Unlock()
+		http.Error(w, "当前有任务或更新正在运行，请完成后再重启", http.StatusConflict)
+		return
+	}
+	if s.restarting {
+		s.mu.Unlock()
+		http.Error(w, "程序正在重启中，请稍候", http.StatusConflict)
+		return
+	}
+	if !s.updateReady {
+		s.mu.Unlock()
+		http.Error(w, "尚未安装新版本，请先执行一键更新", http.StatusBadRequest)
+		return
+	}
+	s.restarting = true
+	ver := s.updateReadyVer
+	exePath := s.updateExePath
+	fn := s.restartFn
+	s.mu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	json.NewEncoder(w).Encode(map[string]any{
+		"status":  "restarting",
+		"version": ver,
+	})
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
+
+	if fn != nil {
+		go func() {
+			time.Sleep(250 * time.Millisecond)
+			_ = fn(exePath)
+		}()
+	}
 }
 
 func (s *server) handleGeoIPStatus(w http.ResponseWriter, r *http.Request) {
@@ -522,6 +894,11 @@ func (s *server) handleGeoIPUpdate(w http.ResponseWriter, r *http.Request) {
 	if s.running {
 		s.mu.Unlock()
 		http.Error(w, "测速任务运行中，请等待测速完成后再更新 IP 库", http.StatusConflict)
+		return
+	}
+	if s.appUpdating || s.restarting {
+		s.mu.Unlock()
+		http.Error(w, "程序正在更新或重启中，请稍候再更新 IP 库", http.StatusConflict)
 		return
 	}
 	if s.geoUpdating {
@@ -847,6 +1224,11 @@ func (s *server) handleRun(w http.ResponseWriter, r *http.Request) {
 	if s.running {
 		s.mu.Unlock()
 		http.Error(w, "已有任务在运行中", http.StatusConflict)
+		return
+	}
+	if s.appUpdating || s.restarting {
+		s.mu.Unlock()
+		http.Error(w, "程序正在更新或重启中，请稍候再开始测速", http.StatusConflict)
 		return
 	}
 	s.running = true
@@ -1183,6 +1565,8 @@ func (s *server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		case frame := <-ch:
 			fmt.Fprint(w, frame)
 			flusher.Flush()
+		case <-s.shutdownCh:
+			return
 		case <-r.Context().Done():
 			return
 		}

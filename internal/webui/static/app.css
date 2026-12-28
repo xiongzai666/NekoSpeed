@@ -214,6 +214,55 @@ button[aria-expanded="true"] .chevron-ico { transform: rotate(180deg); }
   line-height: 1.2;
 }
 
+.version-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  white-space: nowrap;
+  max-width: 220px;
+  transition: background-color var(--t-ui) var(--ease-ui), border-color var(--t-ui) var(--ease-ui), color var(--t-ui) var(--ease-ui);
+}
+.version-chip #appVersionText {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.version-chip:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+.version-chip.has-update {
+  background: var(--info-bg);
+  border-color: var(--info-border);
+  color: var(--info-fg);
+}
+.version-chip.is-ready {
+  background: var(--success-bg);
+  border-color: var(--success-border);
+  color: var(--success-fg);
+}
+.version-chip-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--primary);
+  flex-shrink: 0;
+}
+.version-chip.is-ready .version-chip-dot {
+  background: var(--success-dot);
+}
+
 .topbar-right {
   display: flex;
   align-items: center;
@@ -386,6 +435,11 @@ button[aria-expanded="true"] .chevron-ico { transform: rotate(180deg); }
   color: var(--warning-fg);
   border-color: var(--warning-border);
 }
+.geo-mode-badge.is-error {
+  background: var(--danger-bg);
+  color: var(--danger-fg);
+  border-color: var(--danger-border);
+}
 
 .geo-progress {
   width: 100%;
@@ -440,6 +494,50 @@ button[aria-expanded="true"] .chevron-ico { transform: rotate(180deg); }
   font-size: 11px;
   color: var(--muted);
   line-height: 1.4;
+}
+
+.update-hint {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.45;
+  word-break: break-word;
+}
+.update-hint.is-error {
+  color: var(--danger-fg);
+  font-weight: 600;
+}
+.update-popover-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+.update-release-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--primary-fg);
+  text-decoration: none;
+  white-space: nowrap;
+}
+.update-release-link:hover {
+  text-decoration: underline;
+}
+.update-release-link .ico {
+  width: 12px;
+  height: 12px;
+}
+.update-popover-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  flex-wrap: wrap;
 }
 
 /* Android VPN/代理提示横幅 */
@@ -2146,6 +2244,7 @@ body.topo-resizing * {
   .metric-strip { grid-template-columns: 1fr; gap: 10px; }
   .metric-item { border-right: none; padding: 0 0 10px; border-bottom: 1px solid var(--border); }
   .metric-item:last-child { border-bottom: none; padding-bottom: 0; }
+  .version-chip { max-width: 160px; }
   .topbar-right { width: 100%; justify-content: flex-end; gap: 6px; }
   .env-geo-pill { max-width: 195px; }
   .env-geo-pill #envGeoSummary { overflow: hidden; text-overflow: ellipsis; }
