@@ -26,9 +26,12 @@ import (
 	"nekospeed/internal/model"
 )
 
-// ResetHosts 清空 mihomo 全局 DefaultHosts，避免 Web UI 常驻进程在多次测速间残留旧的预检 IP 映射。
+// ResetHosts 清空 mihomo 全局 DefaultHosts 与代理域名直连解析缓存，避免 Web UI 多次测速间残留旧映射。
 func ResetHosts() {
 	resolver.DefaultHosts = resolver.NewHosts(trie.New[resolver.HostValue]())
+	if resolver.ProxyServerHostResolver != nil {
+		resolver.ProxyServerHostResolver.ClearCache()
+	}
 }
 
 // PreflightTimeout 单个 IP:port 的 TCP 探测超时。
@@ -46,9 +49,10 @@ var preflightDNServers = []string{
 
 // PreflightResult 汇总预检结果。
 type PreflightResult struct {
-	PinnedHosts  int      // 成功钉住 IP 的域名数
-	FailedHosts  []string // 全部采样 IP 均不可达的域名
-	SkippedHosts int      // 服务器本身为 IP 字面量而跳过的数量
+	PinnedHosts    int      // 成功钉住 IP 的域名数
+	DNSFailedHosts []string // DNS 未采到任何有效非 Fake-IP 的域名
+	FailedHosts    []string // 已采到公网 IP 但 TCP 探活全部不可达的域名
+	SkippedHosts   int      // 服务器本身为 IP 字面量而跳过的数量
 }
 
 // PreflightServers 对 nodes 中出现的服务器域名做可达性预检。
@@ -104,9 +108,13 @@ func PreflightServers(ctx context.Context, nodes []model.Node) PreflightResult {
 		wg.Add(1)
 		go func(host string, ports map[uint16]struct{}) {
 			defer wg.Done()
-			good := probeHost(ctx, host, ports)
+			good, dnsOK := probeHost(ctx, host, ports)
 			mu.Lock()
 			defer mu.Unlock()
+			if !dnsOK {
+				res.DNSFailedHosts = append(res.DNSFailedHosts, host)
+				return
+			}
 			if len(good) == 0 {
 				res.FailedHosts = append(res.FailedHosts, host)
 				return
@@ -141,6 +149,9 @@ func PreflightServers(ctx context.Context, nodes []model.Node) PreflightResult {
 					}
 				}
 				if len(ips) == 0 {
+					mu.Lock()
+					res.DNSFailedHosts = append(res.DNSFailedHosts, host)
+					mu.Unlock()
 					return
 				}
 				hv, err := resolver.NewHostValueByIPs(ips)
@@ -157,21 +168,23 @@ func PreflightServers(ctx context.Context, nodes []model.Node) PreflightResult {
 	}
 
 	wg.Wait()
+	sort.Strings(res.DNSFailedHosts)
 	sort.Strings(res.FailedHosts)
 	return res
 }
 
-// probeHost 采集 host 的多个 IP 池样本并探测可达性，返回活 IP 列表。
-// 第一轮：多公共 DNS 并行采样 + 系统解析；全部探测失败时等待缓存过期后第二轮。
-func probeHost(ctx context.Context, host string, ports map[uint16]struct{}) []netip.Addr {
+// probeHost 采集 host 的多个 IP 池样本并探测可达性，返回活 IP 列表与是否至少采到过有效公网 IP。
+// 第一轮：多公共 DNS 并行采样 + 系统解析（全空时自动回退 DoH）；全部探测失败时等待缓存过期后第二轮。
+func probeHost(ctx context.Context, host string, ports map[uint16]struct{}) ([]netip.Addr, bool) {
 	portList := make([]uint16, 0, len(ports))
 	for p := range ports {
 		portList = append(portList, p)
 	}
 	if len(portList) == 0 {
-		return nil
+		return nil, false
 	}
 
+	anyDNS := false
 	for round := 0; round < 2; round++ {
 		if round > 0 {
 			// 等递归缓存（TTL 通常 5s）过期后再采样一轮
@@ -179,19 +192,20 @@ func probeHost(ctx context.Context, host string, ports map[uint16]struct{}) []ne
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				return nil
+				return nil, anyDNS
 			case <-timer.C:
 			}
 		}
 		ips := sampleIPs(ctx, host)
 		if len(ips) == 0 {
-			return nil
+			return nil, anyDNS
 		}
+		anyDNS = true
 		if good := probeIPs(ctx, ips, portList); len(good) > 0 {
-			return good
+			return good, true
 		}
 	}
-	return nil
+	return nil, anyDNS
 }
 
 var (
@@ -254,6 +268,21 @@ func sampleRecordSet(ctx context.Context, host, network string, qtype uint16, ac
 		}
 	}()
 	wg.Wait()
+
+	// 当 53 端口被封禁且系统 DNS 均被 TUN 劫持为 Fake-IP 时，回退经物理网卡 TCP 443 直查 IP 字面量 DoH。
+	if len(seen) == 0 && ctx.Err() == nil {
+		var dwg sync.WaitGroup
+		for _, ep := range preflightDoHEndpoints {
+			dwg.Add(1)
+			go func(endpoint string) {
+				defer dwg.Done()
+				for _, ip := range queryDoHFn(ctx, endpoint, host, qtype) {
+					add(ip)
+				}
+			}(ep)
+		}
+		dwg.Wait()
+	}
 
 	out := make([]netip.Addr, 0, len(seen))
 	for a := range seen {
@@ -357,12 +386,15 @@ func rawPort(raw map[string]any) uint16 {
 	return 0
 }
 
-// FormatPreflightLog 输出一行预检摘要日志。
+// FormatPreflightLog 输出一行预检摘要日志，区分 DNS 解析失败与采样 IP 不可达。
 func FormatPreflightLog(r PreflightResult) string {
-	if r.PinnedHosts == 0 && len(r.FailedHosts) == 0 {
+	if r.PinnedHosts == 0 && len(r.DNSFailedHosts) == 0 && len(r.FailedHosts) == 0 {
 		return ""
 	}
 	s := fmt.Sprintf("预检：%d 个服务器域名已锁定可达 IP", r.PinnedHosts)
+	if len(r.DNSFailedHosts) > 0 {
+		s += fmt.Sprintf("，%d 个域名 DNS 解析失败/均为 Fake-IP（%v）", len(r.DNSFailedHosts), r.DNSFailedHosts)
+	}
 	if len(r.FailedHosts) > 0 {
 		s += fmt.Sprintf("，%d 个全部采样 IP 不可达（%v）", len(r.FailedHosts), r.FailedHosts)
 	}

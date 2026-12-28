@@ -19,6 +19,9 @@ import (
 
 func init() {
 	resolver.DisableIPv6 = false
+	if resolver.ProxyServerHostResolver == nil {
+		resolver.ProxyServerHostResolver = newDirectProxyResolver()
+	}
 }
 
 // UDPProxyDialer 在 model.Dialer 之上暴露 UDP 能力（tester.NAT 等需要）。
@@ -99,5 +102,6 @@ func NewDialer(node model.Node) (model.Dialer, error) {
 	if err != nil {
 		return nil, fmt.Errorf("解析节点 %q 失败: %w", node.Name, err)
 	}
+	patchQUICInitialPacketSize(proxy, DefaultQUICInitialPacketSize)
 	return &proxyDialer{proxy: proxy}, nil
 }

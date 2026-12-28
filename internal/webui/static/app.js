@@ -1261,7 +1261,8 @@
 
     var div = document.createElement('div');
     div.className = 'log-line';
-    if (/^预检：|^输出目录：|^共 \d+ 个节点|^网络环境：|^GeoIP：/.test(line)) div.className += ' info';
+    if (/^预检：/.test(line) && /失败|不可达/.test(line)) div.className += ' warn';
+    else if (/^预检：|^输出目录：|^共 \d+ 个节点|^网络环境：|^GeoIP：/.test(line)) div.className += ' info';
     else if (/跳过/.test(line)) div.className += ' warn';
     else if (/失败|错误|取消/.test(line)) div.className += ' err';
     else if (/^完成：/.test(line)) div.className += ' ok';
@@ -1288,6 +1289,9 @@
       updateProgressUI('正在并发探测节点与预检路由…');
     } else if (/^预检：/.test(line)) {
       updateProgressUI(line);
+      if (/^预检：0 个/.test(line) && /失败|不可达/.test(line)) {
+        showToast(line, 'warn');
+      }
     } else if (/^完成：/.test(line)) {
       state.completedNodes = state.totalNodes;
       updateProgressUI(line);

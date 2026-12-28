@@ -4,6 +4,7 @@ go 1.25.0
 
 require (
 	github.com/metacubex/mihomo v1.19.36
+	github.com/metacubex/quic-go v0.61.1-0.20260727080200-2548683b76f4
 	github.com/miekg/dns v1.1.63
 	github.com/oschwald/maxminddb-golang v1.13.1
 	github.com/pion/stun v0.6.1
@@ -70,7 +71,6 @@ require (
 	github.com/metacubex/mlkem v0.1.0 // indirect
 	github.com/metacubex/naiveproxy-go v0.0.0-20261223031852-b6ff08cb6b1f // indirect
 	github.com/metacubex/qpack v0.6.0 // indirect
-	github.com/metacubex/quic-go v0.61.1-0.20260727080200-2548683b76f4 // indirect
 	github.com/metacubex/randv2 v0.2.0 // indirect
 	github.com/metacubex/restls-client-go v0.1.9 // indirect
 	github.com/metacubex/sing v0.5.11 // indirect

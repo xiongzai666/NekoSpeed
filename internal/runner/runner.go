@@ -395,7 +395,7 @@ func testNode(ctx context.Context, node model.Node, r *model.NodeResult, testSet
 		defer c.Close()
 	}
 
-	needLatency := hasTest(testSet, "speed") || hasTest(testSet, "media")
+	needLatency := hasTest(testSet, "speed") || hasTest(testSet, "media") || hasTest(testSet, "latency")
 	if needLatency {
 		r.Latency = latencyTestFn(ctx, dialer, o.pingURL, o.pingCount)
 		// 延迟测试 100% 丢包说明代理通道不可用，直接熔断后续测速与解锁探测，仅保留入口 IP 解析。

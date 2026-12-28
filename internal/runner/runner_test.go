@@ -409,3 +409,30 @@ func TestTestNodeClosesDialerAndReleasesSemOnAllPaths(t *testing.T) {
 		}
 	})
 }
+
+func TestTestNodeLatencyOnlyMode(t *testing.T) {
+	origDialer, origLat := newDialerFn, latencyTestFn
+	t.Cleanup(func() {
+		newDialerFn = origDialer
+		latencyTestFn = origLat
+	})
+
+	d := &closableTestDialer{id: "lat-only"}
+	newDialerFn = func(model.Node) (model.Dialer, error) { return d, nil }
+	var latCalled atomic.Int32
+	latencyTestFn = func(context.Context, model.Dialer, string, int) *model.LatencyResult {
+		latCalled.Add(1)
+		return &model.LatencyResult{AvgTLSRTT: 45, AvgHTTPS: 90, HTTPSPing: []int{90}}
+	}
+
+	results := runNodes(context.Background(), []model.Node{{Index: 1, Name: "lat-node"}}, []string{"latency"}, Options{Concurrency: 1, PingCount: 1}, nil, nil, nil)
+	if latCalled.Load() != 1 {
+		t.Fatalf("-tests latency 应执行延迟检测 1 次，实际 %d", latCalled.Load())
+	}
+	if len(results) != 1 || results[0].Err != "" || results[0].Latency == nil || results[0].Latency.AvgHTTPS != 90 {
+		t.Fatalf("-tests latency 结果异常: %+v", results[0])
+	}
+	if d.closed.Load() != 1 {
+		t.Fatalf("延迟测完后应关闭 dialer 1 次，实际 %d", d.closed.Load())
+	}
+}

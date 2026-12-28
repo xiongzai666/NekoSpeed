@@ -1,8 +1,12 @@
 package nodepool
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"regexp"
@@ -12,6 +16,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/component/dialer"
+	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/miekg/dns"
 )
 
@@ -251,12 +256,142 @@ func QueryADirect(ctx context.Context, server, host string) []netip.Addr {
 	return queryDNSDirect(ctx, server, host, dns.TypeA)
 }
 
+// preflightDoHEndpoints 为免引导解析的 IP 字面量 DoH 端点（TCP 443），
+// 当 53 端口（UDP/TCP）被出口网络拦截且本机 TUN 劫持系统 DNS 返回 Fake-IP 时作为直连回退。
+var preflightDoHEndpoints = []string{
+	"https://223.5.5.5/dns-query",  // 阿里 DNS DoH
+	"https://1.12.12.12/dns-query", // 腾讯 DNSPod DoH
+	"https://1.1.1.1/dns-query",    // Cloudflare DoH
+}
+
+var (
+	queryDoHFn            = queryDoHDirect
+	dohHTTPClientOnce     sync.Once
+	dohHTTPClient         *http.Client
+	dohHTTPClientOverride *http.Client
+)
+
+func getDoHClient() *http.Client {
+	if dohHTTPClientOverride != nil {
+		return dohHTTPClientOverride
+	}
+	dohHTTPClientOnce.Do(func() {
+		dohHTTPClient = &http.Client{
+			Transport: &http.Transport{
+				Proxy:               nil, // 禁止走环境变量代理，确保直绑物理网卡
+				DialContext:         DialDirectContext,
+				ForceAttemptHTTP2:   true,
+				TLSHandshakeTimeout: 3 * time.Second,
+				IdleConnTimeout:     30 * time.Second,
+				MaxIdleConnsPerHost: 4,
+			},
+		}
+	})
+	return dohHTTPClient
+}
+
+func extractDNSAnswers(r *dns.Msg, qtype uint16) []netip.Addr {
+	if r == nil {
+		return nil
+	}
+	var out []netip.Addr
+	for _, rr := range r.Answer {
+		var ip net.IP
+		switch v := rr.(type) {
+		case *dns.A:
+			if qtype == dns.TypeA {
+				ip = v.A
+			}
+		case *dns.AAAA:
+			if qtype == dns.TypeAAAA {
+				ip = v.AAAA
+			}
+		}
+		if ip == nil {
+			continue
+		}
+		if addr, ok := netip.AddrFromSlice(ip); ok {
+			addr = addr.Unmap()
+			if !IsFakeIPAddr(addr) {
+				out = append(out, addr)
+			}
+		}
+	}
+	return out
+}
+
+// queryDoHDirect 通过绑定物理网卡的 TCP 443 发起 RFC 8484 DoH 查询（自动过滤 Fake-IP）。
+func queryDoHDirect(ctx context.Context, endpoint, host string, qtype uint16) []netip.Addr {
+	m := new(dns.Msg)
+	m.SetQuestion(dns.Fqdn(host), qtype)
+	m.RecursionDesired = true
+	wire, err := m.Pack()
+	if err != nil {
+		return nil
+	}
+
+	rctx, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(rctx, http.MethodPost, endpoint, bytes.NewReader(wire))
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("Content-Type", "application/dns-message")
+	req.Header.Set("Accept", "application/dns-message")
+
+	resp, err := getDoHClient().Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if err != nil || len(body) == 0 {
+		return nil
+	}
+	ans := new(dns.Msg)
+	if err := ans.Unpack(body); err != nil {
+		return nil
+	}
+	return extractDNSAnswers(ans, qtype)
+}
+
+func queryDoHConcurrent(ctx context.Context, host string, qtype uint16) []netip.Addr {
+	var mu sync.Mutex
+	seen := map[netip.Addr]struct{}{}
+	var wg sync.WaitGroup
+	for _, ep := range preflightDoHEndpoints {
+		wg.Add(1)
+		go func(endpoint string) {
+			defer wg.Done()
+			for _, ip := range queryDoHFn(ctx, endpoint, host, qtype) {
+				ip = ip.Unmap()
+				if IsFakeIPAddr(ip) {
+					continue
+				}
+				mu.Lock()
+				seen[ip] = struct{}{}
+				mu.Unlock()
+			}
+		}(ep)
+	}
+	wg.Wait()
+	out := make([]netip.Addr, 0, len(seen))
+	for a := range seen {
+		out = append(out, a)
+	}
+	return out
+}
+
 func queryDNSDirect(ctx context.Context, server, host string, qtype uint16) []netip.Addr {
 	m := new(dns.Msg)
 	m.SetQuestion(dns.Fqdn(host), qtype)
 	m.RecursionDesired = true
 
 	// 优先尝试经物理网卡的 UDP 或 TCP DNS 查询；若检测到 TUN 开启，额外尝试 TCP 53 以防 UDP 53 被 dns-hijack 拦截。
+	const perProtoTimeout = 1500 * time.Millisecond
 	env := GetNetworkEnv()
 	protos := []string{"udp", "tcp"}
 	if env.TUNDetected {
@@ -264,7 +399,7 @@ func queryDNSDirect(ctx context.Context, server, host string, qtype uint16) []ne
 	}
 
 	for _, proto := range protos {
-		rctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		rctx, cancel := context.WithTimeout(ctx, perProtoTimeout)
 		var (
 			r   *dns.Msg
 			err error
@@ -273,7 +408,7 @@ func queryDNSDirect(ctx context.Context, server, host string, qtype uint16) []ne
 			conn, dialErr := dialer.DialContext(rctx, proto, server, dialer.WithInterface(iface))
 			if dialErr == nil {
 				dc := &dns.Conn{Conn: conn}
-				_ = dc.SetDeadline(time.Now().Add(3 * time.Second))
+				_ = dc.SetDeadline(time.Now().Add(perProtoTimeout))
 				if writeErr := dc.WriteMsg(m); writeErr == nil {
 					r, err = dc.ReadMsg()
 				} else {
@@ -285,44 +420,21 @@ func queryDNSDirect(ctx context.Context, server, host string, qtype uint16) []ne
 			}
 		}
 		if r == nil {
-			c := &dns.Client{Net: proto, Timeout: 3 * time.Second}
+			c := &dns.Client{Net: proto, Timeout: perProtoTimeout}
 			r, _, err = c.ExchangeContext(rctx, m, server)
 		}
 		cancel()
 		if err != nil || r == nil {
 			continue
 		}
-		var out []netip.Addr
-		for _, rr := range r.Answer {
-			var ip net.IP
-			switch v := rr.(type) {
-			case *dns.A:
-				if qtype == dns.TypeA {
-					ip = v.A
-				}
-			case *dns.AAAA:
-				if qtype == dns.TypeAAAA {
-					ip = v.AAAA
-				}
-			}
-			if ip == nil {
-				continue
-			}
-			if addr, ok := netip.AddrFromSlice(ip); ok {
-				addr = addr.Unmap()
-				if !IsFakeIPAddr(addr) {
-					out = append(out, addr)
-				}
-			}
-		}
-		if len(out) > 0 {
+		if out := extractDNSAnswers(r, qtype); len(out) > 0 {
 			return out
 		}
 	}
 	return nil
 }
 
-// ResolveHostDirect 直连解析节点服务器域名为真实 IPv4/IPv6 地址，自动绕过 Fake-IP。
+// ResolveHostDirect 直连解析节点服务器域名为真实 IPv4/IPv6 地址，自动绕过 Fake-IP（支持 DoH 兜底）。
 func ResolveHostDirect(ctx context.Context, host string) string {
 	// 1. 先尝试系统解析，若返回的不是 Fake-IP 则直接采用
 	lctx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -353,5 +465,135 @@ func ResolveHostDirect(ctx context.Context, host string) string {
 			return ips[0].String()
 		}
 	}
+	// 3. 若 53 端口被出口防火墙拦截，回退经物理网卡 TCP 443 直查 IP 字面量 DoH
+	if ips := queryDoHConcurrent(ctx, host, dns.TypeA); len(ips) > 0 {
+		return ips[0].String()
+	}
+	if ips := queryDoHConcurrent(ctx, host, dns.TypeAAAA); len(ips) > 0 {
+		return ips[0].String()
+	}
 	return ""
+}
+
+type cachedDirectIPs struct {
+	ips []netip.Addr
+	exp time.Time
+}
+
+// directProxyResolver 实现 mihomo resolver.Resolver，用于代理服务器域名解析（ProxyServerHostResolver），
+// 防止 -preflight=false 或未命中 DefaultHosts 的域名回落系统 DNS 拿到 TUN Fake-IP。
+type directProxyResolver struct {
+	mu    sync.Mutex
+	cache map[string]cachedDirectIPs
+}
+
+func newDirectProxyResolver() *directProxyResolver {
+	return &directProxyResolver{cache: make(map[string]cachedDirectIPs)}
+}
+
+// Invalid 按 mihomo 约定返回 true 表示该解析器已启用有效。
+func (r *directProxyResolver) Invalid() bool {
+	return r != nil
+}
+
+func (r *directProxyResolver) getCached(key string) ([]netip.Addr, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ent, ok := r.cache[key]
+	if !ok || time.Now().After(ent.exp) {
+		return nil, false
+	}
+	return append([]netip.Addr(nil), ent.ips...), true
+}
+
+func (r *directProxyResolver) putCached(key string, ips []netip.Addr) {
+	if len(ips) == 0 {
+		return
+	}
+	r.mu.Lock()
+	r.cache[key] = cachedDirectIPs{
+		ips: append([]netip.Addr(nil), ips...),
+		exp: time.Now().Add(30 * time.Second),
+	}
+	r.mu.Unlock()
+}
+
+func (r *directProxyResolver) LookupIPv4(ctx context.Context, host string) ([]netip.Addr, error) {
+	if ip, err := netip.ParseAddr(host); err == nil {
+		ip = ip.Unmap()
+		if ip.Is4() {
+			return []netip.Addr{ip}, nil
+		}
+		return nil, resolver.ErrIPVersion
+	}
+	key := "4:" + strings.ToLower(strings.TrimSpace(host))
+	if ips, ok := r.getCached(key); ok {
+		return ips, nil
+	}
+	ips := sampleRecordSet(ctx, host, "ip4", dns.TypeA, func(a netip.Addr) bool {
+		return a.Is4() && !IsFakeIPAddr(a)
+	})
+	if len(ips) == 0 {
+		return nil, resolver.ErrIPNotFound
+	}
+	r.putCached(key, ips)
+	return ips, nil
+}
+
+func (r *directProxyResolver) LookupIPv6(ctx context.Context, host string) ([]netip.Addr, error) {
+	if ip, err := netip.ParseAddr(host); err == nil {
+		ip = ip.Unmap()
+		if ip.Is6() {
+			return []netip.Addr{ip}, nil
+		}
+		return nil, resolver.ErrIPVersion
+	}
+	key := "6:" + strings.ToLower(strings.TrimSpace(host))
+	if ips, ok := r.getCached(key); ok {
+		return ips, nil
+	}
+	ips := sampleRecordSet(ctx, host, "ip6", dns.TypeAAAA, func(a netip.Addr) bool {
+		return a.Is6() && !IsFakeIPAddr(a)
+	})
+	if len(ips) == 0 {
+		return nil, resolver.ErrIPNotFound
+	}
+	r.putCached(key, ips)
+	return ips, nil
+}
+
+func (r *directProxyResolver) LookupIP(ctx context.Context, host string) ([]netip.Addr, error) {
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return []netip.Addr{ip.Unmap()}, nil
+	}
+	if ips, err := r.LookupIPv4(ctx, host); err == nil && len(ips) > 0 {
+		return ips, nil
+	}
+	if !resolver.DisableIPv6 {
+		if ips, err := r.LookupIPv6(ctx, host); err == nil && len(ips) > 0 {
+			return ips, nil
+		}
+	}
+	return nil, resolver.ErrIPNotFound
+}
+
+func (r *directProxyResolver) ResolveECH(ctx context.Context, host string) ([]byte, error) {
+	return nil, nil
+}
+
+func (r *directProxyResolver) ExchangeContext(ctx context.Context, m *dns.Msg) (*dns.Msg, error) {
+	if resolver.SystemResolver != nil {
+		return resolver.SystemResolver.ExchangeContext(ctx, m)
+	}
+	return nil, errors.New("directProxyResolver: ExchangeContext unavailable")
+}
+
+func (r *directProxyResolver) ClearCache() {
+	r.mu.Lock()
+	clear(r.cache)
+	r.mu.Unlock()
+}
+
+func (r *directProxyResolver) ResetConnection() {
+	r.ClearCache()
 }
