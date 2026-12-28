@@ -322,6 +322,9 @@ func TestMergeStack(t *testing.T) {
 }
 
 func TestRealDomesticAnhuiTongchengIP(t *testing.T) {
+	if testing.Short() || os.Getenv("CI") != "" {
+		t.Skip("CI / -short 环境跳过依赖国内实时公网 IP 接口的联网用例；国内解析逻辑已由离线 mock 单测覆盖")
+	}
 	r, err := NewResolver("")
 	if err != nil {
 		t.Fatal(err)
