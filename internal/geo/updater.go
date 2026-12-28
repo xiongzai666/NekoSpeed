@@ -88,7 +88,6 @@ func GetDBStatus(dir string) DBStatus {
 	now := time.Now()
 	files := make([]DBFileStatus, 0, len(specs))
 	presentMap := make(map[string]bool, len(specs))
-	anyStale := false
 
 	for _, sp := range specs {
 		fs := DBFileStatus{Name: sp.name, Label: sp.label}
@@ -102,17 +101,31 @@ func GetDBStatus(dir string) DBStatus {
 			}
 			fs.AgeDays = int(age / (24 * time.Hour))
 			fs.Stale = age > staleDBAge
-			if fs.Stale {
-				anyStale = true
-			}
 			presentMap[sp.name] = true
 		}
 		files = append(files, fs)
 	}
 
 	hasCN := presentMap[geoCNFileName]
-	hasASN := presentMap[ipinfoLiteFileName] || presentMap[geoLiteASNFileName]
+	hasIPinfo := presentMap[ipinfoLiteFileName]
+	hasASN := hasIPinfo || presentMap[geoLiteASNFileName]
 	hasCity := presentMap[geoLiteCityName]
+
+	anyStale := false
+	for i := range files {
+		if !files[i].Present {
+			continue
+		}
+		// 主 ASN 库 ipinfo_lite.mmdb 已存在时，旧兜底库 GeoLite2-ASN.mmdb 不会再被 UpdateDBs 更新，
+		// 不应把已替代的兜底库计入 Stale，避免刚更新完仍持续提示「待更新」。
+		if files[i].Name == geoLiteASNFileName && hasIPinfo {
+			files[i].Stale = false
+			continue
+		}
+		if files[i].Stale {
+			anyStale = true
+		}
+	}
 
 	ready := hasCN || hasASN || hasCity
 	fullReady := hasCN && hasASN && hasCity

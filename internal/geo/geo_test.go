@@ -1038,3 +1038,54 @@ func TestUpdateDBsParallelAndPartialFailure(t *testing.T) {
 		}
 	}
 }
+
+func TestGetDBStatusIgnoresSupersededGeoLiteASNStale(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	oldTime := now.Add(-15 * 24 * time.Hour)
+
+	writeFile := func(name string, mod time.Time) {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("dummy-mmdb"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, mod, mod); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. 三主库新鲜 + 旧兜底 GeoLite2-ASN.mmdb 过期 => 不应判定 Stale
+	writeFile(geoCNFileName, now)
+	writeFile(ipinfoLiteFileName, now)
+	writeFile(geoLiteCityName, now)
+	writeFile(geoLiteASNFileName, oldTime)
+
+	st := GetDBStatus(dir)
+	if !st.FullReady || st.Mode != "offline" {
+		t.Fatalf("期望 offline FullReady, 实际 %+v", st)
+	}
+	if st.Stale {
+		t.Fatalf("存在新鲜 ipinfo_lite.mmdb 时，旧 GeoLite2-ASN.mmdb 不应触发 Stale: %+v", st)
+	}
+	for _, f := range st.Files {
+		if f.Name == geoLiteASNFileName && f.Stale {
+			t.Fatalf("已被 ipinfo_lite 替代的 GeoLite2-ASN.mmdb 不应标记 Stale: %+v", f)
+		}
+	}
+
+	// 2. ipinfo_lite.mmdb 本身过期 => 必须触发 Stale
+	if err := os.Chtimes(filepath.Join(dir, ipinfoLiteFileName), oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if st2 := GetDBStatus(dir); !st2.Stale {
+		t.Fatalf("ipinfo_lite.mmdb 过期时应触发 Stale: %+v", st2)
+	}
+
+	// 3. 无 ipinfo_lite.mmdb 时，仅剩过期的 GeoLite2-ASN.mmdb => 必须触发 Stale
+	if err := os.Remove(filepath.Join(dir, ipinfoLiteFileName)); err != nil {
+		t.Fatal(err)
+	}
+	if st3 := GetDBStatus(dir); !st3.Stale {
+		t.Fatalf("无 ipinfo_lite.mmdb 时，过期的 GeoLite2-ASN.mmdb 应触发 Stale: %+v", st3)
+	}
+}

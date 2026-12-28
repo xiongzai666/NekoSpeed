@@ -2833,7 +2833,7 @@
       var hasIPinfo = files.some(function (f) { return f.name === 'ipinfo_lite.mmdb' && f.present; });
       var hasMaxMindASN = files.some(function (f) { return f.name === 'GeoLite2-ASN.mmdb' && f.present; });
       files.forEach(function (f) {
-        if (f.name === 'GeoLite2-ASN.mmdb' && hasIPinfo && !f.present) return;
+        if (f.name === 'GeoLite2-ASN.mmdb' && hasIPinfo) return;
         if (f.name === 'ipinfo_lite.mmdb' && !f.present && hasMaxMindASN) return;
         var chip = document.createElement('span');
         chip.className = 'geo-file-chip' + (f.present ? ' is-present' : '') + (f.stale ? ' is-stale' : '');
