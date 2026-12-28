@@ -157,13 +157,15 @@ func runSelfUpdate(apply bool, proxy string) {
 	}
 
 	lastStage := ""
+	lastPct := -10
 	res, err := updater.Apply(ctx, updater.ApplyOptions{
 		Check: chk,
 		Proxy: proxy,
 		OnProgress: func(stage string, pct int) {
-			if stage != lastStage {
+			if stage != lastStage && (pct-lastPct >= 10 || pct <= 10 || pct >= 85) {
 				fmt.Printf("[%3d%%] %s\n", pct, stage)
 				lastStage = stage
+				lastPct = pct
 			}
 		},
 	})

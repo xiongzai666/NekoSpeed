@@ -4,6 +4,7 @@ package updater
 
 import (
 	"archive/tar"
+	"archive/zip"
 	"bufio"
 	"compress/gzip"
 	"context"
@@ -295,12 +296,15 @@ func Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, error) {
 	defer cleanupDL()
 
 	report("正在下载更新包…", 10)
-	actualHash, err := downloadAndHash(ctx, client, opts.Check.AssetURL, opts.Check.CurrentVersion, opts.Check.AssetSize, dlFile, func(pct int) {
-		scaled := 10 + (pct*70)/100
+	actualHash, err := downloadAndHash(ctx, client, opts.Check.AssetURL, opts.Check.CurrentVersion, opts.Check.AssetSize, dlFile, func(pct int, written, total int64, bps float64) {
+		scaled := 10
+		if pct > 0 {
+			scaled = 10 + (pct*70)/100
+		}
 		if scaled > 80 {
 			scaled = 80
 		}
-		report(fmt.Sprintf("正在下载更新包 (%d%%)…", pct), scaled)
+		report(formatDownloadProgress(pct, written, total, bps), scaled)
 	})
 	if closeErr := dlFile.Close(); closeErr != nil && err == nil {
 		err = closeErr
@@ -316,7 +320,7 @@ func Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, error) {
 		return nil, fmt.Errorf("SHA-256 校验失败（期望 %s，实际 %s），已丢弃下载文件", expectedHash, actualHash)
 	}
 
-	// 4. 准备待替换二进制（Windows 直接为 .exe；Linux/macOS 从 .tar.gz 安全解包）
+	// 4. 准备待替换二进制（Windows 优先从 .zip 安全解压，兼容直接 .exe；Linux/macOS 从 .tar.gz 安全解包）
 	report("正在准备替换新版本…", 90)
 	stagedPath := exePath + ".new"
 	_ = os.Remove(stagedPath)
@@ -327,12 +331,22 @@ func Apply(ctx context.Context, opts ApplyOptions) (*ApplyResult, error) {
 		}
 	}()
 
-	if strings.HasSuffix(strings.ToLower(opts.Check.AssetName), ".tar.gz") {
+	lowerAsset := strings.ToLower(opts.Check.AssetName)
+	switch {
+	case strings.HasSuffix(lowerAsset, ".tar.gz"):
 		targetBinName := fmt.Sprintf("nekospeed-%s-%s", goos, goarch)
 		if err := extractBinaryFromTarGz(dlPath, targetBinName, stagedPath); err != nil {
 			return nil, fmt.Errorf("解包更新文件失败: %w", err)
 		}
-	} else {
+	case strings.HasSuffix(lowerAsset, ".zip"):
+		targetBinName := fmt.Sprintf("nekospeed-%s-%s", goos, goarch)
+		if goos == "windows" {
+			targetBinName += ".exe"
+		}
+		if err := extractBinaryFromZip(dlPath, targetBinName, stagedPath); err != nil {
+			return nil, fmt.Errorf("解压更新文件失败: %w", err)
+		}
+	default:
 		if err := os.Rename(dlPath, stagedPath); err != nil {
 			return nil, fmt.Errorf("准备新版本文件失败: %w", err)
 		}
@@ -396,9 +410,14 @@ func SelectAsset(tag, goos, goarch string, assets []ReleaseAsset) (*ReleaseAsset
 
 	var wantedNames []string
 	var fallbackSuffix string
+	var secondaryNames []string
 	switch goos {
 	case "windows":
-		wantedNames = []string{fmt.Sprintf("nekospeed-windows-%s.exe", goarch)}
+		if tag != "" {
+			wantedNames = []string{fmt.Sprintf("nekospeed_%s_windows-%s.zip", tag, goarch)}
+		}
+		fallbackSuffix = fmt.Sprintf("_windows-%s.zip", goarch)
+		secondaryNames = []string{fmt.Sprintf("nekospeed-windows-%s.exe", goarch)}
 	case "linux", "darwin":
 		if tag != "" {
 			wantedNames = []string{fmt.Sprintf("nekospeed_%s_%s-%s.tar.gz", tag, goos, goarch)}
@@ -421,6 +440,13 @@ func SelectAsset(tag, goos, goarch string, assets []ReleaseAsset) (*ReleaseAsset
 	if fallbackSuffix != "" {
 		for i := range assets {
 			if strings.HasPrefix(assets[i].Name, "nekospeed_") && strings.HasSuffix(assets[i].Name, fallbackSuffix) {
+				return &assets[i], checksum
+			}
+		}
+	}
+	for _, name := range secondaryNames {
+		for i := range assets {
+			if assets[i].Name == name {
 				return &assets[i], checksum
 			}
 		}
@@ -774,7 +800,7 @@ func downloadSmallText(ctx context.Context, client *http.Client, rawURL, ver str
 	return string(raw), nil
 }
 
-func downloadAndHash(ctx context.Context, client *http.Client, rawURL, ver string, expectedSize int64, dst io.Writer, onPct func(int)) (string, error) {
+func downloadAndHash(ctx context.Context, client *http.Client, rawURL, ver string, expectedSize int64, dst io.Writer, onProgress func(pct int, written, total int64, bps float64)) (string, error) {
 	cctx, cancel := context.WithTimeout(ctx, downloadTimeout)
 	defer cancel()
 
@@ -803,8 +829,10 @@ func downloadAndHash(ctx context.Context, client *http.Client, rawURL, ver strin
 	mw := io.MultiWriter(dst, hasher)
 	lr := io.LimitReader(resp.Body, maxAssetBytes+1)
 
-	buf := make([]byte, 32*1024)
+	buf := make([]byte, 128*1024)
 	var written int64
+	start := time.Now()
+	var lastReport time.Time
 	lastPct := -1
 	for {
 		n, rerr := lr.Read(buf)
@@ -816,14 +844,29 @@ func downloadAndHash(ctx context.Context, client *http.Client, rawURL, ver strin
 			if _, werr := mw.Write(buf[:n]); werr != nil {
 				return "", fmt.Errorf("写入临时文件失败: %w", werr)
 			}
-			if total > 0 && onPct != nil {
-				pct := int((written * 100) / total)
-				if pct > 100 {
-					pct = 100
+			if onProgress != nil {
+				now := time.Now()
+				pct := -1
+				if total > 0 {
+					pct = int((written * 100) / total)
+					if pct > 100 {
+						pct = 100
+					}
 				}
-				if pct != lastPct && (pct-lastPct >= 3 || pct == 100) {
-					lastPct = pct
-					onPct(pct)
+				due := lastReport.IsZero() ||
+					pct == 100 ||
+					now.Sub(lastReport) >= 350*time.Millisecond ||
+					(pct >= 0 && pct-lastPct >= 3 && now.Sub(lastReport) >= 150*time.Millisecond)
+				if due {
+					var bps float64
+					if elapsed := now.Sub(start).Seconds(); elapsed >= 0.05 {
+						bps = float64(written) / elapsed
+					}
+					lastReport = now
+					if pct >= 0 {
+						lastPct = pct
+					}
+					onProgress(pct, written, total, bps)
 				}
 			}
 		}
@@ -838,6 +881,96 @@ func downloadAndHash(ctx context.Context, client *http.Client, rawURL, ver strin
 		return "", errors.New("下载的更新包为空")
 	}
 	return hex.EncodeToString(hasher.Sum(nil)), nil
+}
+
+func formatDownloadProgress(pct int, written, total int64, bps float64) string {
+	var detail string
+	if total > 0 {
+		detail = fmt.Sprintf("%s / %s", formatSizeBytes(written), formatSizeBytes(total))
+	} else {
+		detail = formatSizeBytes(written)
+	}
+	if bps > 0 {
+		detail += " · " + formatSpeedBytes(bps)
+	}
+	if pct >= 0 {
+		return fmt.Sprintf("正在下载更新包 %d%%（%s）", pct, detail)
+	}
+	return fmt.Sprintf("正在下载更新包（%s）", detail)
+}
+
+func formatSizeBytes(b int64) string {
+	if b >= 1<<20 {
+		return fmt.Sprintf("%.1f MB", float64(b)/(1<<20))
+	}
+	if b >= 1<<10 {
+		return fmt.Sprintf("%.0f KB", float64(b)/(1<<10))
+	}
+	return fmt.Sprintf("%d B", b)
+}
+
+func formatSpeedBytes(bps float64) string {
+	if bps >= 1<<20 {
+		return fmt.Sprintf("%.1f MB/s", bps/(1<<20))
+	}
+	return fmt.Sprintf("%.0f KB/s", bps/(1<<10))
+}
+
+func extractBinaryFromZip(archivePath, targetBinName, dstPath string) error {
+	zr, err := zip.OpenReader(archivePath)
+	if err != nil {
+		return fmt.Errorf("打开 zip 归档失败: %w", err)
+	}
+	defer zr.Close()
+
+	for _, zf := range zr.File {
+		if zf.FileInfo().IsDir() || zf.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		rawName := strings.ReplaceAll(zf.Name, `\`, "/")
+		if strings.HasPrefix(rawName, "/") || strings.Contains(rawName, ":") {
+			return fmt.Errorf("归档包含非法路径条目: %q", zf.Name)
+		}
+		cleanName := path.Clean(rawName)
+		if cleanName == ".." || strings.HasPrefix(cleanName, "../") || strings.Contains(cleanName, "/../") {
+			return fmt.Errorf("归档包含路径穿越条目: %q", zf.Name)
+		}
+		segs := strings.Split(cleanName, "/")
+		if len(segs) > 2 || segs[len(segs)-1] != targetBinName {
+			continue
+		}
+
+		rc, err := zf.Open()
+		if err != nil {
+			return err
+		}
+		out, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+		if err != nil {
+			_ = rc.Close()
+			return err
+		}
+		n, copyErr := io.Copy(out, io.LimitReader(rc, maxAssetBytes+1))
+		closeOutErr := out.Close()
+		closeInErr := rc.Close()
+		if copyErr != nil {
+			_ = os.Remove(dstPath)
+			return copyErr
+		}
+		if closeOutErr != nil {
+			_ = os.Remove(dstPath)
+			return closeOutErr
+		}
+		if closeInErr != nil {
+			_ = os.Remove(dstPath)
+			return closeInErr
+		}
+		if n == 0 || n > maxAssetBytes {
+			_ = os.Remove(dstPath)
+			return fmt.Errorf("解压后的二进制体积异常 (%d 字节)", n)
+		}
+		return nil
+	}
+	return fmt.Errorf("压缩包中未找到目标可执行文件 %s", targetBinName)
 }
 
 func extractBinaryFromTarGz(archivePath, targetBinName, dstPath string) error {
